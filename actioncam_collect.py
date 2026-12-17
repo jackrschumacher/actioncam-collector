@@ -354,36 +354,47 @@ def unique_target(target: Path, source: MediaFile) -> Path:
 # time recorded inside the file instead.
 # --------------------------------------------------------------------------- #
 
+def _mp4_boxes(fh, start: int, end: int):
+    """Yield (type, body offset, end offset) for the MP4 boxes between start and end."""
+    pos = start
+    while pos + 8 <= end:
+        fh.seek(pos)
+        header = fh.read(16)
+        if len(header) < 8:
+            return
+        size, kind = struct.unpack(">I4s", header[:8])
+        body = pos + 8
+        if size == 1:
+            if len(header) < 16:
+                return
+            size = struct.unpack(">Q", header[8:16])[0]
+            body = pos + 16
+        elif size == 0:
+            size = end - pos
+        if size < 8:
+            return
+        yield kind, body, pos + size
+        pos += size
+
+
+def _mp4_child(fh, start: int, end: int, path: list[bytes]) -> tuple[int, int] | None:
+    """(body, end) of the box at `path` (e.g. [b"moov", b"udta"]) inside start..end."""
+    for kind, body, box_end in _mp4_boxes(fh, start, end):
+        if kind == path[0]:
+            return (body, box_end) if len(path) == 1 else \
+                _mp4_child(fh, body, box_end, path[1:])
+    return None
+
+
 def _mp4_creation_time(fh) -> datetime | None:
     """creation_time from the MP4 'moov/mvhd' box. By the spec it's UTC, and GoPro
     follows that (checked against photos taken just before and after)."""
-    def boxes(start: int, end: int):
-        pos = start
-        while pos + 8 <= end:
-            fh.seek(pos)
-            header = fh.read(16)
-            if len(header) < 8:
-                return
-            size, kind = struct.unpack(">I4s", header[:8])
-            body = pos + 8
-            if size == 1:
-                if len(header) < 16:
-                    return
-                size = struct.unpack(">Q", header[8:16])[0]
-                body = pos + 16
-            elif size == 0:
-                size = end - pos
-            if size < 8:
-                return
-            yield kind, body, pos + size
-            pos += size
-
     fh.seek(0, os.SEEK_END)
     file_end = fh.tell()
-    for kind, body, end in boxes(0, file_end):
+    for kind, body, end in _mp4_boxes(fh, 0, file_end):
         if kind != b"moov":
             continue
-        for sub, sbody, _ in boxes(body, end):
+        for sub, sbody, _ in _mp4_boxes(fh, body, end):
             if sub != b"mvhd":
                 continue
             fh.seek(sbody)
@@ -483,6 +494,46 @@ def capture_time(path: Path) -> datetime | None:
     return None
 
 
+# Some GoPros (seen on the 2024 "HERO", firmware H24.03) write only the year into
+# the CDAT ("creation date") field of the GPMF metadata in moov/udta, e.g. 2026
+# instead of a Unix timestamp. Current exiftool reads CDAT as CreationDate in Unix
+# seconds, so 2026 becomes 1970-01-01 00:33:46, and apps that trust CreationDate
+# (Immich does) date the video 1970. GPMF entry: 'CDAT' 'J'(uint64) size 8 count 1.
+_CDAT_ENTRY = b"CDATJ\x08\x00\x01"
+_YEAR_2000 = 946684800  # any CDAT below this can't be a real Unix timestamp
+
+
+def fix_gopro_cdat(path: Path, dry_run: bool = False) -> str | None:
+    """Overwrite a bogus GoPro CDAT in `path` (in place, same size) with the
+    recording time from the MP4 header. Returns a short description of the
+    change, or None if there was nothing to fix. Only ever call on a copy."""
+    try:
+        with open(path, "rb" if dry_run else "r+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            gpmf = _mp4_child(fh, 0, fh.tell(), [b"moov", b"udta", b"GPMF"])
+            if gpmf is None:
+                return None
+            body, end = gpmf
+            fh.seek(body)
+            data = fh.read(end - body)
+            at = data.find(_CDAT_ENTRY)
+            if at < 0 or data.find(_CDAT_ENTRY, at + 1) >= 0:
+                return None  # missing, or ambiguous: leave alone
+            value_at = body + at + len(_CDAT_ENTRY)
+            old = struct.unpack(">Q", data[at + len(_CDAT_ENTRY):at + len(_CDAT_ENTRY) + 8])[0]
+            if old >= _YEAR_2000:
+                return None  # looks like a real timestamp already
+            taken = _mp4_creation_time(fh)
+            if taken is None:
+                return None
+            if not dry_run:
+                fh.seek(value_at)
+                fh.write(struct.pack(">Q", int(taken.timestamp())))
+            return f"CDAT {old} -> {taken.astimezone():%Y-%m-%d %H:%M:%S}"
+    except (OSError, struct.error):
+        return None
+
+
 def apply_capture_time(src: Path, dst: Path) -> bool:
     """Set dst's modified time to src's capture time. Returns True if it was found."""
     taken = capture_time(src)
@@ -494,11 +545,17 @@ def apply_capture_time(src: Path, dst: Path) -> bool:
 
 
 def fix_dates(folder: Path, dry_run: bool) -> int:
-    """Re-date already-copied GoPro files in `folder` (recursively) from their metadata."""
-    fixed = unchanged = missing = 0
+    """Re-date already-copied GoPro files in `folder` (recursively) from their metadata,
+    and repair the bogus CDAT creation date some GoPro videos carry."""
+    fixed = unchanged = missing = cdat_fixed = 0
     for path in sorted(folder.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in (".mp4", ".jpg", ".gpr", ".lrv", ".thm"):
             continue
+        if path.suffix.lower() == ".mp4":
+            change = fix_gopro_cdat(path, dry_run)
+            if change:
+                print(f"  {path.name}: {change}")
+                cdat_fixed += 1
         taken = capture_time(path)
         if taken is None:
             missing += 1
@@ -515,7 +572,9 @@ def fix_dates(folder: Path, dry_run: bool) -> int:
             os.utime(path, (taken.timestamp(), taken.timestamp()))
         fixed += 1
     verb = "Would fix" if dry_run else "Fixed"
-    print(f"\n{verb} {fixed} file(s); {unchanged} already right; {missing} without a capture time.")
+    print(f"\n{verb} the modified time of {fixed} file(s); {unchanged} already right; "
+          f"{missing} without a capture time.")
+    print(f"{verb} the embedded creation date (CDAT) of {cdat_fixed} video(s).")
     return 0
 
 
@@ -536,6 +595,8 @@ def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
                     pct = done * 100 // size
                     print(f"\r  {label}  {pct:3d}%  ({human_size(done)} / {human_size(size)})",
                           end="", flush=True)
+        if src.suffix.lower() == ".mp4":
+            fix_gopro_cdat(tmp)  # the copy, never the card
         shutil.copystat(src, tmp)
         apply_capture_time(src, tmp)  # the card's file times are often off by hours
         os.replace(tmp, dst)
