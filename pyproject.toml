@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "actioncam-collector"
+version = "1.0.0"
+description = "Copy full-quality files off a GoPro camera or SD card, skipping LRV/THM clutter"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+
+[project.scripts]
+actioncam-collect = "actioncam_collect:main"
+
+[tool.setuptools]
+py-modules = ["actioncam_collect"]

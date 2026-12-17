@@ -1,1 +1,66 @@
 # actioncam-collector
+
+A command-line tool for Windows, Linux and macOS that copies the full-quality files off a GoPro SD card or camera into a folder you choose. It skips the `.LRV` and `.THM` preview files. It needs only Python 3.8 or newer, with no other dependencies.
+
+| Format | What it is | Copied by default |
+| :-- | :-- | :-- |
+| `.MP4` | Full-resolution video (`GX…`, `GH…`, `GOPR…`) | yes |
+| `.JPG` | Full-resolution photos | yes |
+| `.GPR` | RAW photos | yes |
+| `.WAV` | Separate high-quality audio | yes |
+| `.LRV` | Low-res preview video for the Quik app | only if asked for |
+| `.THM` | Thumbnails | only if asked for |
+
+## Install
+
+```sh
+pip install .            # installs the `actioncam-collect` command
+# or run it without installing:
+python actioncam_collect.py
+```
+
+## Use
+
+Run it with no arguments and it asks for each setting: where the card is (it detects plugged-in GoPro cards and cameras and offers them by number), which formats to copy (shows how many of each are on the card), and where to save. If the destination folder doesn't exist, it asks before creating it.
+
+```sh
+actioncam-collect
+```
+
+In the source and destination prompts, **Tab completes paths** on Linux and macOS. On Windows, run `pip install pyreadline3` to get it there too.
+
+Or pass everything on the command line:
+
+```sh
+actioncam-collect E:\ D:\Footage\Trip                       # Windows SD card, all four formats
+actioncam-collect /media/$USER/GOPRO ~/Videos/gopro -f mp4  # Linux, video only
+actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --create   # macOS
+```
+
+| Option | Meaning |
+| :-- | :-- |
+| `source` | SD card root, camera storage, the `DCIM` folder, or one `100GOPRO` folder. If you leave it out, the tool uses the GoPro card or camera that is plugged in |
+| `dest` | Folder to copy into |
+| `-f, --formats` | e.g. `mp4,jpg`. Default: `mp4,jpg,gpr,wav`. Also takes `lrv`, `thm`, or `everything` |
+| `--by` | Destination layout: `flat` (default), `type` (`MP4/`, `JPG/`…) or `folder` (`100GOPRO/`…) |
+| `-c, --create, -y` | Create the destination without asking and skip the confirmation |
+| `-l, --list` | List the GoPro cards and cameras that are plugged in |
+| `-n, --dry-run` | Show what would be copied, without copying anything |
+| `--overwrite` | Replace files that already exist in the destination |
+
+What it does:
+
+- **Finds the card for you.** It looks where each OS mounts removable drives: drive letters on Windows, `/Volumes` on macOS, and `/media`, `/run/media`, `/mnt` on Linux. On Linux it also checks GVFS camera mounts. A card counts as a GoPro if it has `DCIM/1xxGOPRO` folders or the files GoPro writes when it formats a card, so a freshly formatted, empty card is still listed.
+- **Scans every folder.** It copies from `100GOPRO`, `101GOPRO`, `102GOPRO` and so on.
+- **Handles chaptered videos.** Long recordings are split into chapters (`GX010015`, `GX020015`…). The tool lists them and warns if a chapter is missing from the card.
+- **Is safe to re-run.** It skips files already in the destination with the same size. Each copy is written to a `.part` file and renamed when complete, so an interrupted copy never leaves a half-written file behind. Run it again to resume.
+- **Avoids name clashes.** If two folders hold different files with the same name, the second one is saved as `NAME_101GOPRO.JPG` instead of overwriting the first.
+- **Never deletes anything** from the card.
+
+## Connecting the camera directly
+
+An SD card in a card reader works the same on every OS. With the camera plugged in over USB, results vary by OS:
+
+- **Linux:** the camera mounts over MTP. In your file manager, open the camera and copy the path, usually something like `/run/user/1000/gvfs/mtp:host=GoPro_…/`. The tool usually detects it on its own. Newer cameras must be set to MTP in their USB connection settings, not GoPro Connect.
+- **Windows:** the camera appears under *This PC* as a portable device with no drive letter. Windows doesn't expose a normal file path for it, so this tool (like any command-line program) can't read it. Use an SD card reader instead.
+- **macOS:** the camera appears in Image Capture or Photos, not as a disk. Use an SD card reader.

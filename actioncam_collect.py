@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""actioncam-collect: copy the full-quality files off a GoPro camera or SD card.
+
+Works on Windows, Linux and macOS with only the Python standard library.
+
+The source can be any of:
+  * the root of the SD card (e.g. E:\\ or /media/me/GOPRO)
+  * the camera's mounted storage (e.g. /run/user/1000/gvfs/mtp:host=.../...)
+  * the DCIM folder itself, or a single 100GOPRO folder
+
+Every DCIM/NNNGOPRO folder found is scanned.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+# Formats worth copying, in the order they are offered.
+FORMATS: dict[str, str] = {
+    "mp4": "Full-resolution video",
+    "jpg": "Full-resolution photos",
+    "gpr": "RAW photos (only if RAW photo mode was on)",
+    "wav": "Separate high-quality audio (only if RAW audio was on)",
+}
+# Preview clutter: never copied unless asked for explicitly.
+EXTRA_FORMATS: dict[str, str] = {
+    "lrv": "Low-resolution preview video (for the Quik app)",
+    "thm": "Tiny thumbnail images",
+}
+ALL_FORMATS = {**FORMATS, **EXTRA_FORMATS}
+DEFAULT_FORMATS = list(FORMATS)
+
+GOPRO_FOLDER = re.compile(r"^\d{3}GOPRO$", re.IGNORECASE)
+# GX010015.MP4 -> prefix GX, chapter 01, video id 0015
+CHAPTERED = re.compile(r"^(G[XHL])(\d{2})(\d{4})$", re.IGNORECASE)
+# Older models: GOPR0015.MP4 is chapter 1, GP010015.MP4 chapter 2, ...
+OLD_FIRST = re.compile(r"^GOPR(\d{4})$", re.IGNORECASE)
+OLD_NEXT = re.compile(r"^GP(\d{2})(\d{4})$", re.IGNORECASE)
+
+
+# --------------------------------------------------------------------------- #
+# Small terminal helpers
+# --------------------------------------------------------------------------- #
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def ask(prompt: str, default: str | None = None) -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = input(f"{prompt}{suffix}: ").strip()
+    except EOFError:
+        answer = ""
+    return answer or (default or "")
+
+
+def confirm(prompt: str, default: bool = True) -> bool:
+    hint = "Y/n" if default else "y/N"
+    while True:
+        answer = ask(f"{prompt} ({hint})").lower()
+        if not answer:
+            return default
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        print("  Please answer y or n.")
+
+
+def clean_path(raw: str) -> Path:
+    """Turn user input into a Path: strip quotes (drag-and-drop), expand ~ and %VARS%."""
+    raw = raw.strip().strip('"').strip("'")
+    return Path(os.path.expandvars(os.path.expanduser(raw)))
+
+
+# --------------------------------------------------------------------------- #
+# Tab completion of paths in the interactive prompts
+# --------------------------------------------------------------------------- #
+
+try:  # GNU readline (Linux), libedit (macOS), or pyreadline3 if installed (Windows)
+    import readline
+except ImportError:  # pragma: no cover - plain Windows Python
+    readline = None  # type: ignore[assignment]
+
+
+def _complete_path(text: str, state: int) -> str | None:
+    """readline completer: complete `text` as a file system path, folders get a separator."""
+    if state == 0:
+        quote = text[:1] if text[:1] in ("'", '"') else ""
+        typed = text[len(quote):]
+        expanded = os.path.expandvars(os.path.expanduser(typed))
+        folder, partial = os.path.split(expanded)
+        matches = []
+        try:
+            names = sorted(os.listdir(folder or "."))
+        except OSError:
+            names = []
+        fold = os.name == "nt" or sys.platform == "darwin"  # case-insensitive file systems
+        for name in names:
+            if (name.lower().startswith(partial.lower()) if fold else name.startswith(partial)):
+                full = os.path.join(folder, name)
+                # Keep what the user typed (e.g. "~/") and append the rest of the name.
+                shown = typed[: len(typed) - len(partial)] + name
+                if os.path.isdir(full):
+                    shown += os.sep
+                matches.append(quote + shown)
+        _complete_path.matches = matches  # type: ignore[attr-defined]
+    matches = getattr(_complete_path, "matches", [])
+    return matches[state] if state < len(matches) else None
+
+
+def ask_path(prompt: str, default: str | None = None) -> str:
+    """Like ask(), but Tab completes file system paths where readline is available."""
+    if readline is None:
+        return ask(prompt, default)
+    old_completer, old_delims = readline.get_completer(), readline.get_completer_delims()
+    readline.set_completer(_complete_path)
+    readline.set_completer_delims("\t\n")  # the whole line is one path, spaces included
+    if "libedit" in (readline.__doc__ or ""):
+        readline.parse_and_bind("bind ^I rl_complete")
+    else:
+        readline.parse_and_bind("tab: complete")
+    try:
+        return ask(prompt, default)
+    finally:
+        readline.set_completer(old_completer)
+        readline.set_completer_delims(old_delims)
+
+
+# --------------------------------------------------------------------------- #
+# Finding files
+# --------------------------------------------------------------------------- #
+
+def find_gopro_folders(source: Path) -> list[Path]:
+    """Return every NNNGOPRO folder reachable from `source`, sorted."""
+    if GOPRO_FOLDER.match(source.name):
+        return [source]
+
+    candidates: list[Path] = []
+    search_roots = [source]
+    # Look for DCIM at the top level and one level down (camera mounts often
+    # expose a storage folder such as "GoPro MTP Client Disk Volume").
+    try:
+        for child in source.iterdir():
+            if child.is_dir():
+                search_roots.append(child)
+    except OSError:
+        pass
+
+    for root in search_roots:
+        dcim = root if root.name.upper() == "DCIM" else None
+        if dcim is None:
+            for child in _safe_iterdir(root):
+                if child.is_dir() and child.name.upper() == "DCIM":
+                    dcim = child
+                    break
+        if dcim is None:
+            continue
+        for child in _safe_iterdir(dcim):
+            if child.is_dir() and GOPRO_FOLDER.match(child.name):
+                candidates.append(child)
+
+    # De-duplicate (source itself may be DCIM and also listed as a root).
+    unique = sorted({p.resolve(): p for p in candidates}.values(), key=lambda p: p.name.upper())
+    return unique
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except OSError:
+        return []
+
+
+# --------------------------------------------------------------------------- #
+# Detecting plugged-in GoPro cards and cameras
+# --------------------------------------------------------------------------- #
+
+# Files GoPro puts on every card it formats, so an empty card is still recognised.
+GOPRO_MARKERS = ("Get_started_with_GoPro.url", "MISC/version.txt", "MISC/GoPro-owner.txt")
+
+
+@dataclass
+class Device:
+    path: Path
+    folders: list  # NNNGOPRO folders found (may be empty on a freshly formatted card)
+    kind: str  # "SD card / drive" or "camera (USB)"
+
+
+def _mount_points() -> list[tuple[Path, str]]:
+    """Places where removable drives and USB cameras show up on this OS."""
+    points: list[tuple[Path, str]] = []
+    if os.name == "nt":
+        import string
+        for letter in string.ascii_uppercase[2:]:  # skip A: and B: (floppy prompts)
+            drive = Path(f"{letter}:\\")
+            if os.path.exists(drive):
+                points.append((drive, "SD card / drive"))
+        return points
+
+    def children(base: Path, kind: str) -> None:
+        for child in _safe_iterdir(base):
+            if child.is_dir():
+                points.append((child, kind))
+
+    if sys.platform == "darwin":
+        children(Path("/Volumes"), "SD card / drive")
+        return points
+
+    # Ubuntu/Debian: /media/$USER/<card>; Fedora/Arch: /run/media/$USER/<card>;
+    # older systems and manual mounts: /media/<card>, /mnt/<card>.
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    if user:
+        children(Path("/media") / user, "SD card / drive")
+        children(Path("/run/media") / user, "SD card / drive")
+    for base in (Path("/media"), Path("/mnt")):
+        for child in _safe_iterdir(base):
+            if child.is_dir() and child.name != user:
+                points.append((child, "SD card / drive"))
+    # Cameras over USB are mounted by GVFS (GNOME, Cinnamon, ...) or KIO (KDE) as MTP.
+    if hasattr(os, "getuid"):
+        children(Path(f"/run/user/{os.getuid()}/gvfs"), "camera (USB)")
+    return points
+
+
+def _looks_like_gopro(path: Path) -> bool:
+    return any((path / marker).exists() for marker in GOPRO_MARKERS)
+
+
+def detect_devices() -> list[Device]:
+    """Return GoPro SD cards and cameras that are currently plugged in."""
+    found: dict[Path, Device] = {}
+    for mount, kind in _mount_points():
+        try:
+            key = mount.resolve()
+        except OSError:
+            continue
+        if key in found:
+            continue
+        folders = find_gopro_folders(mount)
+        if folders or _looks_like_gopro(mount) or "gopro" in mount.name.lower():
+            found[key] = Device(mount, folders, kind)
+    return list(found.values())
+
+
+def describe_device(dev: Device) -> str:
+    if not dev.folders:
+        return f"{dev.path}  ({dev.kind}, no photos or videos)"
+    count = sum(1 for folder in dev.folders for f in _safe_iterdir(folder)
+                if f.suffix.lower().lstrip(".") in FORMATS)
+    return f"{dev.path}  ({dev.kind}, {count} files)"
+
+
+@dataclass
+class MediaFile:
+    path: Path
+    ext: str  # lower case, no dot
+    size: int
+
+
+def scan(folders: list[Path], formats: list[str]) -> list[MediaFile]:
+    wanted = set(formats)
+    files: list[MediaFile] = []
+    for folder in folders:
+        for entry in sorted(_safe_iterdir(folder), key=lambda p: p.name.upper()):
+            ext = entry.suffix.lower().lstrip(".")
+            if ext in wanted and entry.is_file():
+                try:
+                    size = entry.stat().st_size
+                except OSError:
+                    size = 0
+                files.append(MediaFile(entry, ext, size))
+    return files
+
+
+def chapter_info(stem: str) -> tuple[str, int] | None:
+    """Return (video key, chapter number) for a GoPro video file name, else None."""
+    m = CHAPTERED.match(stem)
+    if m:
+        return f"{m.group(1).upper()}{m.group(3)}", int(m.group(2))
+    m = OLD_FIRST.match(stem)
+    if m:
+        return f"GOPR{m.group(1)}", 1
+    m = OLD_NEXT.match(stem)
+    if m:
+        return f"GOPR{m.group(2)}", int(m.group(1)) + 1
+    return None
+
+
+def chapter_report(files: list[MediaFile]) -> tuple[dict[str, list[int]], list[str]]:
+    """Group videos by recording and flag any recording with a missing chapter."""
+    videos: dict[str, list[int]] = defaultdict(list)
+    for f in files:
+        if f.ext != "mp4":
+            continue
+        info = chapter_info(f.path.stem)
+        if info:
+            videos[info[0]].append(info[1])
+    warnings = []
+    for key, chapters in sorted(videos.items()):
+        chapters.sort()
+        missing = sorted(set(range(1, chapters[-1] + 1)) - set(chapters))
+        if missing:
+            warnings.append(f"{key}: chapter(s) {', '.join(map(str, missing))} not found on the card")
+    return videos, warnings
+
+
+# --------------------------------------------------------------------------- #
+# Copying
+# --------------------------------------------------------------------------- #
+
+def target_for(f: MediaFile, dest: Path, organize: str) -> Path:
+    if organize == "type":
+        return dest / f.ext.upper() / f.path.name
+    if organize == "folder":
+        return dest / f.path.parent.name / f.path.name
+    return dest / f.path.name
+
+
+def unique_target(target: Path, source: MediaFile) -> Path:
+    """Avoid overwriting a different file that happens to share the name."""
+    stem, suffix = target.stem, target.suffix
+    tag = source.path.parent.name  # e.g. 101GOPRO
+    candidate = target.with_name(f"{stem}_{tag}{suffix}")
+    n = 2
+    while candidate.exists() and candidate.stat().st_size != source.size:
+        candidate = target.with_name(f"{stem}_{tag}_{n}{suffix}")
+        n += 1
+    return candidate
+
+
+def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
+    tmp = dst.with_name(dst.name + ".part")
+    chunk = 8 * 1024 * 1024
+    done = 0
+    show = sys.stdout.isatty()
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            while True:
+                buf = fin.read(chunk)
+                if not buf:
+                    break
+                fout.write(buf)
+                done += len(buf)
+                if show and size:
+                    pct = done * 100 // size
+                    print(f"\r  {label}  {pct:3d}%  ({human_size(done)} / {human_size(size)})",
+                          end="", flush=True)
+        shutil.copystat(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        if show:
+            width = shutil.get_terminal_size().columns - 1
+            print("\r" + " " * width + "\r", end="", flush=True)
+
+
+def copy_files(files: list[MediaFile], dest: Path, organize: str, overwrite: bool,
+               dry_run: bool) -> tuple[int, int, int]:
+    copied = skipped = failed = 0
+    total = len(files)
+    width = len(str(total))
+    for i, f in enumerate(files, 1):
+        target = target_for(f, dest, organize)
+        label = f"[{i:>{width}}/{total}] {f.path.parent.name}/{f.path.name}"
+
+        if target.exists() and not overwrite:
+            if target.stat().st_size == f.size:
+                print(f"  {label}  already there, skipped")
+                skipped += 1
+                continue
+            target = unique_target(target, f)
+            if target.exists():  # same-size copy under the renamed name
+                print(f"  {label}  already there as {target.name}, skipped")
+                skipped += 1
+                continue
+
+        if dry_run:
+            print(f"  {label}  -> {target}  ({human_size(f.size)})")
+            copied += 1
+            continue
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copy_with_progress(f.path, target, f.size, label)
+            print(f"  {label}  copied ({human_size(f.size)})")
+            copied += 1
+        except KeyboardInterrupt:
+            raise
+        except OSError as e:
+            print(f"  {label}  FAILED: {e}", file=sys.stderr)
+            failed += 1
+    return copied, skipped, failed
+
+
+# --------------------------------------------------------------------------- #
+# Argument handling and interactive prompts
+# --------------------------------------------------------------------------- #
+
+def parse_formats(raw: str) -> list[str]:
+    if raw.strip().lower() == "all":
+        return list(DEFAULT_FORMATS)
+    if raw.strip().lower() == "everything":
+        return list(ALL_FORMATS)
+    chosen = []
+    for part in re.split(r"[,\s]+", raw.strip().lower()):
+        part = part.lstrip(".")
+        if not part:
+            continue
+        if part not in ALL_FORMATS:
+            raise ValueError(f"unknown format '{part}' (choose from {', '.join(ALL_FORMATS)})")
+        if part not in chosen:
+            chosen.append(part)
+    if not chosen:
+        raise ValueError("no formats chosen")
+    return chosen
+
+
+def prompt_source(devices: list[Device]) -> Path:
+    print("\nWhere is the GoPro?")
+    default = None
+    if devices:
+        print("Found these GoPro cards / cameras:")
+        for n, dev in enumerate(devices, 1):
+            print(f"  {n}. {describe_device(dev)}")
+        # Default to the first one that actually has something on it.
+        with_files = [n for n, dev in enumerate(devices, 1) if dev.folders]
+        default = str(with_files[0] if with_files else 1)
+        print("Enter a number, or type a path (Tab completes).")
+    else:
+        print("No GoPro card or camera was detected. Type the path to the SD card, the")
+        print("camera's storage, or the DCIM folder (Tab completes). For example:")
+        if os.name == "nt":
+            print("  E:\\")
+        elif sys.platform == "darwin":
+            print("  /Volumes/Untitled")
+        else:
+            print("  /media/$USER/GOPRO   or   /run/user/1000/gvfs/mtp:host=GoPro_.../")
+    while True:
+        raw = ask_path("Source", default)
+        if not raw:
+            continue
+        if raw.isdigit() and devices:
+            n = int(raw)
+            if 1 <= n <= len(devices):
+                return devices[n - 1].path
+            print(f"  Choose 1-{len(devices)}, or type a path.")
+            continue
+        path = clean_path(raw)
+        if path.is_dir():
+            return path
+        print(f"  '{path}' is not a folder I can open. Try again.")
+
+
+def prompt_formats(available: dict[str, int]) -> list[str]:
+    print("\nWhich formats should be copied?")
+    keys = list(ALL_FORMATS)
+    for n, key in enumerate(keys, 1):
+        count = available.get(key, 0)
+        default_mark = "*" if key in DEFAULT_FORMATS else " "
+        print(f"  {n}. {default_mark} .{key.upper():<4} {ALL_FORMATS[key]:<55} {count} on card")
+    print("  (* = included by default. Enter numbers or names, e.g. '1,2' or 'mp4 jpg')")
+    while True:
+        raw = ask("Formats", "all")
+        # allow numbers
+        parts = re.split(r"[,\s]+", raw.strip())
+        if parts and all(p.isdigit() for p in parts if p):
+            try:
+                raw = ",".join(keys[int(p) - 1] for p in parts if p)
+            except IndexError:
+                print("  That number isn't in the list.")
+                continue
+        try:
+            return parse_formats(raw)
+        except ValueError as e:
+            print(f"  {e}")
+
+
+def prompt_dest() -> Path:
+    print("\nWhere should the files go? Give an existing folder, or a new one to create.")
+    default = str(Path.home() / "Videos" / "GoPro") if (Path.home() / "Videos").is_dir() \
+        else str(Path.home() / "GoPro")
+    return clean_path(ask_path("Destination folder (Tab completes)", default))
+
+
+def ensure_dest(dest: Path, assume_yes: bool, interactive: bool) -> bool:
+    if dest.is_dir():
+        return True
+    if dest.exists():
+        print(f"error: '{dest}' exists and is not a folder.", file=sys.stderr)
+        return False
+    if not (assume_yes or (interactive and confirm(f"'{dest}' doesn't exist. Create it?"))):
+        if not interactive and not assume_yes:
+            print(f"error: '{dest}' doesn't exist. Pass --create (or -y) to create it.",
+                  file=sys.stderr)
+        return False
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        print(f"Created {dest}")
+        return True
+    except OSError as e:
+        print(f"error: could not create '{dest}': {e}", file=sys.stderr)
+        return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="actioncam-collect",
+        description="Copy full-quality files (MP4, JPG, GPR, WAV) from a GoPro camera or SD "
+                    "card, skipping the .LRV and .THM preview clutter. Run with no arguments "
+                    "for interactive mode.",
+        epilog="examples:\n"
+               "  actioncam-collect E:\\ D:\\Footage\\Trip\n"
+               "  actioncam-collect /media/me/GOPRO ~/Videos/gopro -f mp4,gpr --create\n"
+               "  actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --dry-run",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("source", nargs="?",
+                   help="SD card root, camera storage, DCIM or NNNGOPRO folder "
+                        "(default: the GoPro card or camera that is plugged in)")
+    p.add_argument("dest", nargs="?", help="folder to copy into (created if you agree / --create)")
+    p.add_argument("-f", "--formats", metavar="LIST",
+                   help="comma-separated: mp4,jpg,gpr,wav (default: all four). "
+                        "Also accepts lrv,thm, or 'everything' for all six.")
+    p.add_argument("--by", dest="organize", choices=("flat", "type", "folder"), default="flat",
+                   help="layout in the destination: flat (default), type (MP4/, JPG/ ...), "
+                        "or folder (100GOPRO/, 101GOPRO/ ...)")
+    p.add_argument("-c", "--create", "-y", "--yes", dest="yes", action="store_true",
+                   help="create the destination without asking and skip the confirmation")
+    p.add_argument("--overwrite", action="store_true",
+                   help="overwrite files that already exist in the destination")
+    p.add_argument("-n", "--dry-run", action="store_true", help="show what would be copied")
+    p.add_argument("-l", "--list", action="store_true",
+                   help="list the GoPro cards and cameras that are plugged in, then exit")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    interactive = sys.stdin.isatty() and not args.yes
+
+    if args.list:
+        devices = detect_devices()
+        if not devices:
+            print("No GoPro card or camera detected.")
+        for dev in devices:
+            print(describe_device(dev))
+        return 0
+
+    # ---- source ----
+    if args.source:
+        source = clean_path(args.source)
+        if not source.is_dir():
+            print(f"error: source '{source}' is not a folder.", file=sys.stderr)
+            return 2
+    else:
+        devices = detect_devices()
+        if interactive:
+            source = prompt_source(devices)
+        else:
+            with_files = [d for d in devices if d.folders]
+            if len(with_files) != 1:
+                problem = "no GoPro card or camera was found" if not with_files else \
+                    "more than one GoPro card or camera was found"
+                print(f"error: {problem}; give the source path.", file=sys.stderr)
+                for dev in devices:
+                    print(f"  {describe_device(dev)}", file=sys.stderr)
+                return 2
+            source = with_files[0].path
+            print(f"Using {describe_device(with_files[0])}")
+
+    folders = find_gopro_folders(source)
+    if not folders:
+        print(f"error: no DCIM/100GOPRO-style folders found under '{source}'.", file=sys.stderr)
+        print("       Point at the SD card root, the camera storage, or the DCIM folder.",
+              file=sys.stderr)
+        return 1
+    print(f"Found: {', '.join(str(f) for f in folders)}")
+
+    # ---- formats ----
+    if args.formats:
+        try:
+            formats = parse_formats(args.formats)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    elif interactive and not (args.source and args.dest):
+        counts: dict[str, int] = defaultdict(int)
+        for f in scan(folders, list(ALL_FORMATS)):
+            counts[f.ext] += 1
+        formats = prompt_formats(counts)
+    else:
+        formats = list(DEFAULT_FORMATS)
+
+    files = scan(folders, formats)
+    if not files:
+        print(f"Nothing to copy: no {', '.join('.' + x.upper() for x in formats)} files found.")
+        return 0
+
+    # ---- summary ----
+    by_ext: dict[str, list[MediaFile]] = defaultdict(list)
+    for f in files:
+        by_ext[f.ext].append(f)
+    total_size = sum(f.size for f in files)
+    print("\nTo copy:")
+    for ext in formats:
+        group = by_ext.get(ext, [])
+        print(f"  .{ext.upper():<4} {len(group):>5} files  {human_size(sum(f.size for f in group)):>10}")
+    print(f"  {'total':<5} {len(files):>5} files  {human_size(total_size):>10}")
+
+    if "mp4" in formats:
+        videos, warnings = chapter_report(files)
+        multi = {k: v for k, v in videos.items() if len(v) > 1}
+        if multi:
+            print(f"\n{len(multi)} recording(s) are split into chapters; all chapters found are "
+                  "copied:")
+            for key, chapters in sorted(multi.items()):
+                print(f"  {key}: {len(chapters)} chapters")
+        for w in warnings:
+            print(f"  warning: {w}")
+
+    # ---- destination ----
+    if args.dest:
+        dest = clean_path(args.dest)
+    elif interactive:
+        dest = prompt_dest()
+    else:
+        print("error: a destination path is required.", file=sys.stderr)
+        return 2
+
+    if not args.dry_run and not ensure_dest(dest, args.yes, interactive):
+        return 1
+
+    if not args.dry_run and dest.is_dir():
+        free = shutil.disk_usage(dest).free
+        if free < total_size:
+            print(f"warning: only {human_size(free)} free in '{dest}', "
+                  f"need up to {human_size(total_size)}.")
+            if not (interactive and confirm("Continue anyway?", default=False)):
+                return 1
+
+    if interactive and not args.dry_run:
+        if not confirm(f"\nCopy {len(files)} files ({human_size(total_size)}) to '{dest}'?"):
+            print("Cancelled.")
+            return 1
+
+    print()
+    try:
+        copied, skipped, failed = copy_files(files, dest, args.organize, args.overwrite,
+                                             args.dry_run)
+    except KeyboardInterrupt:
+        print("\nInterrupted. Files copied so far are complete; re-run to resume.")
+        return 130
+
+    action = "Would copy" if args.dry_run else "Copied"
+    print(f"\n{action} {copied}, skipped {skipped} already present, {failed} failed.")
+    if not args.dry_run:
+        print(f"Files are in: {dest.resolve()}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
