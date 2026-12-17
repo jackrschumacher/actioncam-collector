@@ -17,9 +17,11 @@ import argparse
 import os
 import re
 import shutil
+import struct
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 __version__ = "1.0.0"
@@ -343,6 +345,180 @@ def unique_target(target: Path, source: MediaFile) -> Path:
     return candidate
 
 
+# --------------------------------------------------------------------------- #
+# Capture time
+#
+# The card's own file times can't be trusted: FAT stores them in local time with
+# no time zone, and Linux (and some Macs) read them as UTC, which shifts every
+# file by the camera's UTC offset. So each copy's modified time is set from the
+# time recorded inside the file instead.
+# --------------------------------------------------------------------------- #
+
+def _mp4_creation_time(fh) -> datetime | None:
+    """creation_time from the MP4 'moov/mvhd' box. By the spec it's UTC, and GoPro
+    follows that (checked against photos taken just before and after)."""
+    def boxes(start: int, end: int):
+        pos = start
+        while pos + 8 <= end:
+            fh.seek(pos)
+            header = fh.read(16)
+            if len(header) < 8:
+                return
+            size, kind = struct.unpack(">I4s", header[:8])
+            body = pos + 8
+            if size == 1:
+                if len(header) < 16:
+                    return
+                size = struct.unpack(">Q", header[8:16])[0]
+                body = pos + 16
+            elif size == 0:
+                size = end - pos
+            if size < 8:
+                return
+            yield kind, body, pos + size
+            pos += size
+
+    fh.seek(0, os.SEEK_END)
+    file_end = fh.tell()
+    for kind, body, end in boxes(0, file_end):
+        if kind != b"moov":
+            continue
+        for sub, sbody, _ in boxes(body, end):
+            if sub != b"mvhd":
+                continue
+            fh.seek(sbody)
+            data = fh.read(12)
+            if len(data) < 12:
+                return None
+            seconds = struct.unpack(">Q", data[4:12])[0] if data[0] == 1 \
+                else struct.unpack(">I", data[4:8])[0]
+            if seconds == 0:
+                return None
+            return datetime(1904, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+    return None
+
+
+def _tiff_original_time(fh, base: int) -> datetime | None:
+    """DateTimeOriginal (+ OffsetTimeOriginal) from a TIFF/EXIF block starting at `base`."""
+    fh.seek(base)
+    order = fh.read(2)
+    if order not in (b"II", b"MM"):
+        return None
+    e = "<" if order == b"II" else ">"
+
+    def u16(off: int) -> int:
+        fh.seek(base + off)
+        return struct.unpack(e + "H", fh.read(2))[0]
+
+    def u32(off: int) -> int:
+        fh.seek(base + off)
+        return struct.unpack(e + "I", fh.read(4))[0]
+
+    def ifd(off: int) -> dict[int, tuple[int, int, int]]:
+        entries = {}
+        for i in range(u16(off)):
+            entry = off + 2 + 12 * i
+            fh.seek(base + entry)
+            tag, typ, count = struct.unpack(e + "HHI", fh.read(8))
+            entries[tag] = (typ, count, entry + 8)
+        return entries
+
+    def ascii(entry: tuple[int, int, int]) -> str:
+        _typ, count, value_at = entry
+        if count > 4:
+            value_at = u32(value_at)
+        fh.seek(base + value_at)
+        return fh.read(count).split(b"\0")[0].decode("ascii", "replace").strip()
+
+    try:
+        ifd0 = ifd(u32(4))
+        if 0x8769 not in ifd0:
+            return None
+        exif = ifd(u32(ifd0[0x8769][2]))
+        if 0x9003 not in exif:
+            return None
+        taken = datetime.strptime(ascii(exif[0x9003]), "%Y:%m:%d %H:%M:%S")
+        offset = ascii(exif[0x9011]) if 0x9011 in exif else ""
+        m = re.match(r"^([+-])(\d{2}):(\d{2})$", offset)
+        if m:
+            delta = timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
+            return taken.replace(tzinfo=timezone(-delta if m.group(1) == "-" else delta))
+        return taken.astimezone()  # no offset recorded: assume this computer's time zone
+    except (struct.error, ValueError, OSError):
+        return None
+
+
+def _jpeg_original_time(fh) -> datetime | None:
+    fh.seek(0)
+    if fh.read(2) != b"\xff\xd8":
+        return None
+    while True:
+        marker = fh.read(4)
+        if len(marker) < 4 or marker[0] != 0xFF or marker[1] in (0xD9, 0xDA):
+            return None  # end of headers
+        length = struct.unpack(">H", marker[2:])[0]
+        start = fh.tell()
+        if marker[1] == 0xE1 and fh.read(6) == b"Exif\0\0":
+            return _tiff_original_time(fh, start + 6)
+        fh.seek(start + length - 2)
+
+
+def capture_time(path: Path) -> datetime | None:
+    """When the photo or video was taken, from the file's own metadata, if found."""
+    ext = path.suffix.lower()
+    try:
+        with open(path, "rb") as fh:
+            if ext in (".mp4", ".lrv"):
+                found = _mp4_creation_time(fh)
+            elif ext in (".jpg", ".thm"):
+                found = _jpeg_original_time(fh)
+            elif ext == ".gpr":  # GoPro RAW is a TIFF/DNG file
+                found = _tiff_original_time(fh, 0)
+            else:
+                return None
+    except OSError:
+        return None
+    if found and found.year >= 2005:  # an unset camera clock gives a bogus early date
+        return found
+    return None
+
+
+def apply_capture_time(src: Path, dst: Path) -> bool:
+    """Set dst's modified time to src's capture time. Returns True if it was found."""
+    taken = capture_time(src)
+    if taken is None:
+        return False
+    stamp = taken.timestamp()
+    os.utime(dst, (stamp, stamp))
+    return True
+
+
+def fix_dates(folder: Path, dry_run: bool) -> int:
+    """Re-date already-copied GoPro files in `folder` (recursively) from their metadata."""
+    fixed = unchanged = missing = 0
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".mp4", ".jpg", ".gpr", ".lrv", ".thm"):
+            continue
+        taken = capture_time(path)
+        if taken is None:
+            missing += 1
+            print(f"  {path.name}: no capture time recorded, left as is")
+            continue
+        current = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+        if abs(current.timestamp() - taken.timestamp()) < 2:
+            unchanged += 1
+            continue
+        when = taken.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        shift = (taken.timestamp() - current.timestamp()) / 3600
+        print(f"  {path.name}: {current:%Y-%m-%d %H:%M:%S} -> {when}  ({shift:+.1f} h)")
+        if not dry_run:
+            os.utime(path, (taken.timestamp(), taken.timestamp()))
+        fixed += 1
+    verb = "Would fix" if dry_run else "Fixed"
+    print(f"\n{verb} {fixed} file(s); {unchanged} already right; {missing} without a capture time.")
+    return 0
+
+
 def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
     tmp = dst.with_name(dst.name + ".part")
     chunk = 8 * 1024 * 1024
@@ -361,6 +537,7 @@ def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
                     print(f"\r  {label}  {pct:3d}%  ({human_size(done)} / {human_size(size)})",
                           end="", flush=True)
         shutil.copystat(src, tmp)
+        apply_capture_time(src, tmp)  # the card's file times are often off by hours
         os.replace(tmp, dst)
     except BaseException:
         try:
@@ -631,6 +808,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--clear-card", action="store_true",
                    help="after copying, delete the copied files and their .LRV/.THM previews "
                         "from the card without asking (you are asked otherwise)")
+    p.add_argument("--fix-dates", metavar="FOLDER",
+                   help="set the modified time of files already copied into FOLDER to the "
+                        "time they were taken, then exit (with -n, only show the changes)")
     p.add_argument("-l", "--list", action="store_true",
                    help="list the GoPro cards and cameras that are plugged in, then exit")
     p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -640,6 +820,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     interactive = sys.stdin.isatty() and not args.yes
+
+    if args.fix_dates:
+        folder = clean_path(args.fix_dates)
+        if not folder.is_dir():
+            print(f"error: '{folder}' is not a folder.", file=sys.stderr)
+            return 2
+        return fix_dates(folder, args.dry_run)
 
     if args.list:
         devices = detect_devices()

@@ -44,6 +44,7 @@ actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --create   # macOS
 | `-f, --formats` | e.g. `mp4,jpg`. Default: `mp4,jpg,gpr,wav`. Also takes `lrv`, `thm`, or `everything` |
 | `--by` | Destination layout: `flat` (default), `type` (`MP4/`, `JPG/`…) or `folder` (`100GOPRO/`…) |
 | `-c, --create, -y` | Create the destination without asking and skip the confirmation |
+| `--fix-dates FOLDER` | Set already-copied files' modified times to when they were taken, then exit |
 | `-l, --list` | List the GoPro cards and cameras that are plugged in |
 | `-n, --dry-run` | Show what would be copied, without copying anything |
 | `--clear-card` | After copying, delete the copied files and their previews from the card without asking |
@@ -52,6 +53,7 @@ actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --create   # macOS
 What it does:
 
 - **Finds the card for you.** It looks where each OS mounts removable drives: drive letters on Windows, `/Volumes` on macOS, and `/media`, `/run/media`, `/mnt` on Linux. On Linux it also checks GVFS camera mounts. A card counts as a GoPro if it has `DCIM/1xxGOPRO` folders or the files GoPro writes when it formats a card, so a freshly formatted, empty card is still listed.
+- **Sets the right timestamps.** The card stores file times in local time with no time zone, and Linux and some Macs read them as UTC, so the times come out several hours off. Each copy's modified time is set from the time recorded inside the file instead: EXIF for photos, the MP4 header for videos. To repair copies made some other way, run `actioncam-collect --fix-dates FOLDER` (add `-n` to preview).
 - **Scans every folder.** It copies from `100GOPRO`, `101GOPRO`, `102GOPRO` and so on.
 - **Handles chaptered videos.** Long recordings are split into chapters (`GX010015`, `GX020015`…). The tool lists them and warns if a chapter is missing from the card.
 - **Is safe to re-run.** It skips files already in the destination with the same size. Each copy is written to a `.part` file and renamed when complete, so an interrupted copy never leaves a half-written file behind. Run it again to resume.
