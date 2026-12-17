@@ -46,6 +46,7 @@ actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --create   # macOS
 | `-c, --create, -y` | Create the destination without asking and skip the confirmation |
 | `-l, --list` | List the GoPro cards and cameras that are plugged in |
 | `-n, --dry-run` | Show what would be copied, without copying anything |
+| `--clear-card` | After copying, delete the copied files and their previews from the card without asking |
 | `--overwrite` | Replace files that already exist in the destination |
 
 What it does:
@@ -55,7 +56,11 @@ What it does:
 - **Handles chaptered videos.** Long recordings are split into chapters (`GX010015`, `GX020015`…). The tool lists them and warns if a chapter is missing from the card.
 - **Is safe to re-run.** It skips files already in the destination with the same size. Each copy is written to a `.part` file and renamed when complete, so an interrupted copy never leaves a half-written file behind. Run it again to resume.
 - **Avoids name clashes.** If two folders hold different files with the same name, the second one is saved as `NAME_101GOPRO.JPG` instead of overwriting the first.
-- **Never deletes anything** from the card.
+- **Can clear the card afterwards.** When the copy finishes, it offers to delete what it copied from the card. That includes the `.LRV` and `.THM` previews that share each file's ID (`GX010058.MP4` → `GL010058.LRV`, `GX010058.THM`). Before deleting anything, it checks again that each copy in the destination is the right size. The default answer is No, and nothing is deleted unless you say yes or pass `--clear-card`. It never deletes:
+  - a file that failed to copy, or its previews
+  - a full-quality file you didn't choose to copy (such as a `.GPR` when you copied only `.JPG`)
+  - previews with no matching video
+  - anything outside the `1xxGOPRO` folders
 
 ## Connecting the camera directly
 

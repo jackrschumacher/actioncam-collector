@@ -375,8 +375,10 @@ def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
 
 
 def copy_files(files: list[MediaFile], dest: Path, organize: str, overwrite: bool,
-               dry_run: bool) -> tuple[int, int, int]:
+               dry_run: bool) -> tuple[int, int, int, list[tuple[MediaFile, Path]]]:
+    """Copy files; also return (file, destination) for every file now safely in dest."""
     copied = skipped = failed = 0
+    safe: list[tuple[MediaFile, Path]] = []
     total = len(files)
     width = len(str(total))
     for i, f in enumerate(files, 1):
@@ -387,16 +389,19 @@ def copy_files(files: list[MediaFile], dest: Path, organize: str, overwrite: boo
             if target.stat().st_size == f.size:
                 print(f"  {label}  already there, skipped")
                 skipped += 1
+                safe.append((f, target))
                 continue
             target = unique_target(target, f)
             if target.exists():  # same-size copy under the renamed name
                 print(f"  {label}  already there as {target.name}, skipped")
                 skipped += 1
+                safe.append((f, target))
                 continue
 
         if dry_run:
             print(f"  {label}  -> {target}  ({human_size(f.size)})")
             copied += 1
+            safe.append((f, target))
             continue
 
         try:
@@ -404,12 +409,86 @@ def copy_files(files: list[MediaFile], dest: Path, organize: str, overwrite: boo
             copy_with_progress(f.path, target, f.size, label)
             print(f"  {label}  copied ({human_size(f.size)})")
             copied += 1
+            safe.append((f, target))
         except KeyboardInterrupt:
             raise
         except OSError as e:
             print(f"  {label}  FAILED: {e}", file=sys.stderr)
             failed += 1
-    return copied, skipped, failed
+    return copied, skipped, failed, safe
+
+
+# --------------------------------------------------------------------------- #
+# Clearing the card after a copy
+# --------------------------------------------------------------------------- #
+
+def media_id(stem: str) -> str:
+    """The shared ID of a capture and its companions.
+
+    GX010058.MP4, GL010058.LRV and GX010058.THM all share "010058" (the prefix
+    letter differs for the preview). Older cameras give companions the very same
+    stem (GOPR0015.MP4 / GOPR0015.LRV / GOPR0015.THM), as do photos.
+    """
+    stem = stem.upper()
+    if re.match(r"^G[A-Z]\d{6}$", stem):
+        return stem[2:]
+    return stem
+
+
+@dataclass
+class ClearPlan:
+    delete: list  # Paths on the card that are safe to delete
+    kept: list  # full-quality files sharing an ID that were NOT copied: left alone
+    unverified: list  # copied files whose copy no longer matches: left alone
+
+
+def plan_clear(safe: list[tuple[MediaFile, Path]], folders: list[Path],
+               formats: list[str], dry_run: bool) -> ClearPlan:
+    """Work out what can be deleted from the card.
+
+    Deleted: every file that is now in the destination (checked again here),
+    plus the .LRV/.THM previews that belong to it. Never deleted: a file that
+    failed to copy, or a full-quality file of a format that wasn't selected.
+    """
+    plan = ClearPlan([], [], [])
+    verified_ids: set[tuple[Path, str]] = set()
+    verified_paths: set[Path] = set()
+    for f, target in safe:
+        try:
+            ok = dry_run or (target.is_file() and target.stat().st_size == f.size)
+        except OSError:
+            ok = False
+        if ok:
+            plan.delete.append(f.path)
+            verified_paths.add(f.path)
+            verified_ids.add((f.path.parent, media_id(f.path.stem)))
+        else:
+            plan.unverified.append(f.path)
+
+    for folder in folders:
+        for entry in sorted(_safe_iterdir(folder), key=lambda p: p.name.upper()):
+            if entry in verified_paths or not entry.is_file():
+                continue
+            if (folder, media_id(entry.stem)) not in verified_ids:
+                continue
+            ext = entry.suffix.lower().lstrip(".")
+            if ext in EXTRA_FORMATS and ext not in formats:
+                plan.delete.append(entry)  # preview of something we copied
+            elif ext in ALL_FORMATS:
+                plan.kept.append(entry)  # e.g. a .GPR when only .JPG was chosen
+    return plan
+
+
+def clear_card(paths: list[Path]) -> tuple[int, int]:
+    removed = errors = 0
+    for path in paths:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError as e:
+            print(f"  could not delete {path}: {e}", file=sys.stderr)
+            errors += 1
+    return removed, errors
 
 
 # --------------------------------------------------------------------------- #
@@ -549,6 +628,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overwrite", action="store_true",
                    help="overwrite files that already exist in the destination")
     p.add_argument("-n", "--dry-run", action="store_true", help="show what would be copied")
+    p.add_argument("--clear-card", action="store_true",
+                   help="after copying, delete the copied files and their .LRV/.THM previews "
+                        "from the card without asking (you are asked otherwise)")
     p.add_argument("-l", "--list", action="store_true",
                    help="list the GoPro cards and cameras that are plugged in, then exit")
     p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -666,8 +748,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print()
     try:
-        copied, skipped, failed = copy_files(files, dest, args.organize, args.overwrite,
-                                             args.dry_run)
+        copied, skipped, failed, safe = copy_files(files, dest, args.organize,
+                                                   args.overwrite, args.dry_run)
     except KeyboardInterrupt:
         print("\nInterrupted. Files copied so far are complete; re-run to resume.")
         return 130
@@ -676,6 +758,40 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n{action} {copied}, skipped {skipped} already present, {failed} failed.")
     if not args.dry_run:
         print(f"Files are in: {dest.resolve()}")
+
+    # ---- optionally clear the card ----
+    if safe and (args.clear_card or (interactive and not args.dry_run)):
+        plan = plan_clear(safe, folders, formats, args.dry_run)
+        if plan.delete:
+            size = 0
+            for p in plan.delete:
+                try:
+                    size += p.stat().st_size
+                except OSError:
+                    pass
+            previews = sum(1 for p in plan.delete if p.suffix.lower().lstrip(".") in EXTRA_FORMATS
+                           and p.suffix.lower().lstrip(".") not in formats)
+            print(f"\nThe card can be cleared of {len(plan.delete)} files ({human_size(size)}): "
+                  f"the {len(plan.delete) - previews} copied files and {previews} .LRV/.THM "
+                  "previews that go with them.")
+            if failed or plan.unverified:
+                print(f"  {failed + len(plan.unverified)} file(s) that didn't copy cleanly "
+                      "will stay on the card.")
+            if plan.kept:
+                kinds = sorted({p.suffix.upper() for p in plan.kept})
+                print(f"  {len(plan.kept)} {'/'.join(kinds)} file(s) you didn't choose to copy "
+                      "will stay on the card.")
+            if args.dry_run:
+                print("  (dry run: nothing deleted)")
+            elif args.clear_card or confirm("Delete them from the card? This can't be undone.",
+                                            default=False):
+                removed, errors = clear_card(plan.delete)
+                print(f"Deleted {removed} files from the card"
+                      + (f", {errors} could not be deleted." if errors else "."))
+                if errors:
+                    failed += errors
+            else:
+                print("Card left as it was.")
     return 1 if failed else 0
 
 
