@@ -325,7 +325,18 @@ def chapter_report(files: list[MediaFile]) -> tuple[dict[str, list[int]], list[s
 # Copying
 # --------------------------------------------------------------------------- #
 
+# For --by media: photos in one folder, everything belonging to a video in another,
+# so an app like GoPro Quik can be pointed at just the videos.
+PHOTO_FORMATS = {"jpg", "gpr"}
+
+
+def media_folder(ext: str) -> str:
+    return "Photos" if ext in PHOTO_FORMATS else "Videos"
+
+
 def target_for(f: MediaFile, dest: Path, organize: str) -> Path:
+    if organize == "media":
+        return dest / media_folder(f.ext) / f.path.name
     if organize == "type":
         return dest / f.ext.upper() / f.path.name
     if organize == "folder":
@@ -819,6 +830,20 @@ def prompt_dest() -> Path:
     return clean_path(ask_path("Destination folder (Tab completes)", default))
 
 
+def prompt_layout(files: list[MediaFile]) -> str:
+    photos = sum(1 for f in files if f.ext in PHOTO_FORMATS)
+    videos = len(files) - photos
+    print(f"\nKeep photos and videos apart? ({photos} photo files, {videos} video files)")
+    print("  1. Separate folders: Photos/ and Videos/. Handy when importing only the")
+    print("     videos into an app like GoPro Quik, e.g. to stabilise them.")
+    print("  2. Everything in one folder.")
+    while True:
+        answer = ask("Layout", "1")
+        if answer in ("1", "2"):
+            return "media" if answer == "1" else "flat"
+        print("  Please enter 1 or 2.")
+
+
 def ensure_dest(dest: Path, assume_yes: bool, interactive: bool) -> bool:
     if dest.is_dir():
         return True
@@ -858,9 +883,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-f", "--formats", metavar="LIST",
                    help="comma-separated: mp4,jpg,gpr,wav (default: all four). "
                         "Also accepts lrv,thm, or 'everything' for all six.")
-    p.add_argument("--by", dest="organize", choices=("flat", "type", "folder"), default="flat",
-                   help="layout in the destination: flat (default), type (MP4/, JPG/ ...), "
-                        "or folder (100GOPRO/, 101GOPRO/ ...)")
+    p.add_argument("--by", dest="organize", choices=("flat", "media", "type", "folder"),
+                   help="layout in the destination: flat (all in one folder; the default "
+                        "when not asked), media (Photos/ and Videos/), type (MP4/, JPG/ ...), "
+                        "or folder (100GOPRO/, 101GOPRO/ ...). Asked in interactive mode "
+                        "when there are both photos and videos")
     p.add_argument("-c", "--create", "-y", "--yes", dest="yes", action="store_true",
                    help="create the destination without asking and skip the confirmation")
     p.add_argument("--overwrite", action="store_true",
@@ -980,6 +1007,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.dry_run and not ensure_dest(dest, args.yes, interactive):
         return 1
+
+    if args.organize is None:
+        kinds = {media_folder(f.ext) for f in files}
+        args.organize = prompt_layout(files) if interactive and len(kinds) > 1 else "flat"
 
     if not args.dry_run and dest.is_dir():
         free = shutil.disk_usage(dest).free

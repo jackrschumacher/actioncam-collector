@@ -21,7 +21,7 @@ python actioncam_collect.py
 
 ## Use
 
-Run it with no arguments and it asks for each setting: where the card is (it detects plugged-in GoPro cards and cameras and offers them by number), which formats to copy (shows how many of each are on the card), and where to save. If the destination folder doesn't exist, it asks before creating it.
+Run it with no arguments and it asks for each setting: where the card is (it detects plugged-in GoPro cards and cameras and offers them by number), which formats to copy (shows how many of each are on the card), and where to save. If the destination folder doesn't exist, it asks before creating it. If the card has both photos and videos, it asks whether to put them in separate `Photos/` and `Videos/` folders, which is handy when importing only the videos into an app like GoPro Quik for stabilisation.
 
 ```sh
 actioncam-collect
@@ -42,7 +42,7 @@ actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --create   # macOS
 | `source` | SD card root, camera storage, the `DCIM` folder, or one `100GOPRO` folder. If you leave it out, the tool uses the GoPro card or camera that is plugged in |
 | `dest` | Folder to copy into |
 | `-f, --formats` | e.g. `mp4,jpg`. Default: `mp4,jpg,gpr,wav`. Also takes `lrv`, `thm`, or `everything` |
-| `--by` | Destination layout: `flat` (default), `type` (`MP4/`, `JPG/`…) or `folder` (`100GOPRO/`…) |
+| `--by` | Destination layout: `flat` (all in one folder), `media` (`Photos/` and `Videos/`), `type` (`MP4/`, `JPG/`…) or `folder` (`100GOPRO/`…). In interactive mode you're asked whether to separate photos and videos; otherwise the default is `flat` |
 | `-c, --create, -y` | Create the destination without asking and skip the confirmation |
 | `--fix-dates FOLDER` | Set already-copied files' modified times to when they were taken, then exit |
 | `-l, --list` | List the GoPro cards and cameras that are plugged in |
