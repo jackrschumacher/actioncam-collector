@@ -19,6 +19,7 @@ import re
 import shutil
 import struct
 import sys
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -589,11 +590,110 @@ def fix_dates(folder: Path, dry_run: bool) -> int:
     return 0
 
 
-def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
+# --------------------------------------------------------------------------- #
+# Live progress: one line for the current file, one for the whole copy
+# --------------------------------------------------------------------------- #
+
+def _enable_ansi() -> bool:
+    """Turn on escape-code support in the Windows console; True if it's usable."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # stdout
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))  # VT processing
+    except Exception:
+        return False
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class Progress:
+    """Two live lines under the log: the file being copied and the copy as a whole."""
+
+    def __init__(self, total_files: int, total_bytes: int):
+        self.total_files = total_files
+        self.total_bytes = total_bytes
+        self.files_done = 0
+        self.bytes_done = 0  # finished files, including ones skipped as already there
+        self.copied = 0  # bytes actually transferred, for the speed
+        self.started = time.monotonic()
+        self.shown = 0  # lines currently drawn
+        self.last_draw = 0.0
+        self.enabled = sys.stdout.isatty() and _enable_ansi()
+        try:
+            "█░".encode(sys.stdout.encoding or "ascii")
+            self.full, self.empty = "█", "░"
+        except (UnicodeEncodeError, LookupError):
+            self.full, self.empty = "#", "-"
+
+    def _bar(self, fraction: float, width: int) -> str:
+        filled = int(round(max(0.0, min(1.0, fraction)) * width))
+        return self.full * filled + self.empty * (width - filled)
+
+    def clear(self) -> None:
+        if self.enabled and self.shown:
+            sys.stdout.write("\x1b[2K\x1b[1A" * (self.shown - 1) + "\x1b[2K\r")
+            sys.stdout.flush()
+            self.shown = 0
+
+    def log(self, line: str) -> None:
+        """Print a permanent line above the progress display."""
+        self.clear()
+        print(line, flush=True)
+
+    def update(self, name: str, file_done: int, file_size: int, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_draw < 0.1:
+            return
+        self.last_draw = now
+        cols = max(40, shutil.get_terminal_size().columns - 1)
+        bar_width = max(10, min(30, cols - 62))
+
+        file_frac = file_done / file_size if file_size else 1.0
+        if len(name) > 22:
+            name = name[:21] + "…" if self.full == "█" else name[:19] + "..."
+        line1 = (f"  {name:<22} {self._bar(file_frac, bar_width)} {file_frac * 100:3.0f}%  "
+                 f"{human_size(file_done)} / {human_size(file_size)}")
+
+        done = self.bytes_done + file_done
+        total_frac = done / self.total_bytes if self.total_bytes else 1.0
+        elapsed = now - self.started
+        speed = (self.copied + file_done) / elapsed if elapsed > 0.5 else 0.0
+        eta = f"ETA {_duration((self.total_bytes - done) / speed)}" if speed > 0 else "ETA --:--"
+        count = f"Total {self.files_done + 1}/{self.total_files}"
+        line2 = (f"  {count:<22} {self._bar(total_frac, bar_width)} {total_frac * 100:3.0f}%  "
+                 f"{human_size(done)} / {human_size(self.total_bytes)}  "
+                 f"{human_size(speed) + '/s' if speed else '-- MB/s'}  {eta}")
+
+        self.clear()
+        sys.stdout.write(line1[:cols] + "\n" + line2[:cols])
+        sys.stdout.flush()
+        self.shown = 2
+
+    def finish_file(self, size: int, transferred: bool) -> None:
+        self.files_done += 1
+        self.bytes_done += size
+        if transferred:
+            self.copied += size
+
+
+def copy_with_progress(src: Path, dst: Path, size: int, label: str,
+                       progress: Progress | None = None) -> None:
     tmp = dst.with_name(dst.name + ".part")
     chunk = 8 * 1024 * 1024
     done = 0
-    show = sys.stdout.isatty()
     try:
         with open(src, "rb") as fin, open(tmp, "wb") as fout:
             while True:
@@ -602,10 +702,8 @@ def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
                     break
                 fout.write(buf)
                 done += len(buf)
-                if show and size:
-                    pct = done * 100 // size
-                    print(f"\r  {label}  {pct:3d}%  ({human_size(done)} / {human_size(size)})",
-                          end="", flush=True)
+                if progress:
+                    progress.update(src.name, done, size)
         if src.suffix.lower() == ".mp4":
             fix_gopro_cdat(tmp)  # the copy, never the card
         shutil.copystat(src, tmp)
@@ -617,10 +715,6 @@ def copy_with_progress(src: Path, dst: Path, size: int, label: str) -> None:
         except OSError:
             pass
         raise
-    finally:
-        if show:
-            width = shutil.get_terminal_size().columns - 1
-            print("\r" + " " * width + "\r", end="", flush=True)
 
 
 def copy_files(files: list[MediaFile], dest: Path, organize: str, overwrite: bool,
@@ -630,40 +724,57 @@ def copy_files(files: list[MediaFile], dest: Path, organize: str, overwrite: boo
     safe: list[tuple[MediaFile, Path]] = []
     total = len(files)
     width = len(str(total))
-    for i, f in enumerate(files, 1):
-        target = target_for(f, dest, organize)
-        label = f"[{i:>{width}}/{total}] {f.path.parent.name}/{f.path.name}"
+    progress = Progress(total, sum(f.size for f in files)) if not dry_run else None
+    log = progress.log if progress else print
+    try:
+        for i, f in enumerate(files, 1):
+            target = target_for(f, dest, organize)
+            label = f"[{i:>{width}}/{total}] {f.path.parent.name}/{f.path.name}"
 
-        if target.exists() and not overwrite:
-            if target.stat().st_size == f.size:
-                print(f"  {label}  already there, skipped")
-                skipped += 1
+            if target.exists() and not overwrite:
+                skipped_as = None
+                if target.stat().st_size == f.size:
+                    skipped_as = ""
+                else:
+                    target = unique_target(target, f)
+                    if target.exists():  # same-size copy under the renamed name
+                        skipped_as = f" as {target.name}"
+                if skipped_as is not None:
+                    log(f"  {label}  already there{skipped_as}, skipped")
+                    skipped += 1
+                    safe.append((f, target))
+                    if progress:
+                        progress.finish_file(f.size, transferred=False)
+                    continue
+
+            if dry_run:
+                print(f"  {label}  -> {target}  ({human_size(f.size)})")
+                copied += 1
                 safe.append((f, target))
                 continue
-            target = unique_target(target, f)
-            if target.exists():  # same-size copy under the renamed name
-                print(f"  {label}  already there as {target.name}, skipped")
-                skipped += 1
+
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                progress.update(f.path.name, 0, f.size, force=True)
+                copy_with_progress(f.path, target, f.size, label, progress)
+                progress.finish_file(f.size, transferred=True)
+                log(f"  {label}  copied ({human_size(f.size)})")
+                copied += 1
                 safe.append((f, target))
-                continue
-
-        if dry_run:
-            print(f"  {label}  -> {target}  ({human_size(f.size)})")
-            copied += 1
-            safe.append((f, target))
-            continue
-
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            copy_with_progress(f.path, target, f.size, label)
-            print(f"  {label}  copied ({human_size(f.size)})")
-            copied += 1
-            safe.append((f, target))
-        except KeyboardInterrupt:
-            raise
-        except OSError as e:
-            print(f"  {label}  FAILED: {e}", file=sys.stderr)
-            failed += 1
+            except KeyboardInterrupt:
+                raise
+            except OSError as e:
+                progress.finish_file(f.size, transferred=False)
+                progress.clear()
+                print(f"  {label}  FAILED: {e}", file=sys.stderr)
+                failed += 1
+    finally:
+        if progress:
+            progress.clear()
+            elapsed = time.monotonic() - progress.started
+            if progress.copied and elapsed > 0:
+                print(f"  {human_size(progress.copied)} in {_duration(elapsed)} "
+                      f"({human_size(progress.copied / elapsed)}/s)")
     return copied, skipped, failed, safe
 
 
