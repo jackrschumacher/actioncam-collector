@@ -14,15 +14,17 @@ Every DCIM/NNNGOPRO folder found is scanned.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 __version__ = "1.0.0"
@@ -71,6 +73,17 @@ def ask(prompt: str, default: str | None = None) -> str:
     return answer or (default or "")
 
 
+def choose(prompt: str, options: list[str], default: int = 1) -> int:
+    """Print numbered options and return the 1-based choice."""
+    for n, text in enumerate(options, 1):
+        print(f"  {n}. {text}")
+    while True:
+        answer = ask(prompt, str(default))
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return int(answer)
+        print(f"  Please enter a number from 1 to {len(options)}.")
+
+
 def confirm(prompt: str, default: bool = True) -> bool:
     hint = "Y/n" if default else "y/N"
     while True:
@@ -87,6 +100,8 @@ def confirm(prompt: str, default: bool = True) -> bool:
 def clean_path(raw: str) -> Path:
     """Turn user input into a Path: strip quotes (drag-and-drop), expand ~ and %VARS%."""
     raw = raw.strip().strip('"').strip("'")
+    if os.name == "nt" and re.fullmatch(r"[A-Za-z]:", raw):
+        raw += "\\"  # "E:" alone means the current folder on E:, not the drive's root
     return Path(os.path.expandvars(os.path.expanduser(raw)))
 
 
@@ -208,17 +223,12 @@ def _mount_points() -> list[tuple[Path, str]]:
     """Places where removable drives and USB cameras show up on this OS."""
     points: list[tuple[Path, str]] = []
     if os.name == "nt":
-        import string
-        for letter in string.ascii_uppercase[2:]:  # skip A: and B: (floppy prompts)
-            drive = Path(f"{letter}:\\")
-            if os.path.exists(drive):
-                points.append((drive, "SD card / drive"))
-        return points
+        return _windows_drives()
 
     def children(base: Path, kind: str) -> None:
-        for child in _safe_iterdir(base):
-            if child.is_dir():
-                points.append((child, kind))
+        listed = _probe("list", base) if kind == "camera (USB)" else \
+            [str(c) for c in _safe_iterdir(base) if c.is_dir()]
+        points.extend((Path(child), kind) for child in listed or [])
 
     if sys.platform == "darwin":
         children(Path("/Volumes"), "SD card / drive")
@@ -240,23 +250,105 @@ def _mount_points() -> list[tuple[Path, str]]:
     return points
 
 
+def _windows_drives() -> list[tuple[Path, str]]:
+    """Drive letters that could be an SD card: removable or local disks, not the
+    system drive, network shares or CD drives. Checked without the "There is no
+    disk in the drive" dialog that an empty card reader can otherwise trigger."""
+    import ctypes
+    import string
+    kernel32 = ctypes.windll.kernel32
+    removable, fixed = 2, 3  # GetDriveTypeW results
+    system = os.environ.get("SystemDrive", "C:").upper().rstrip("\\")
+    old_mode = kernel32.SetErrorMode(0x0001)  # SEM_FAILCRITICALERRORS: no dialog boxes
+    points: list[tuple[Path, str]] = []
+    try:
+        mask = kernel32.GetLogicalDrives()
+        for i, letter in enumerate(string.ascii_uppercase):
+            if not mask & (1 << i) or f"{letter}:" == system:
+                continue
+            root = f"{letter}:\\"
+            if kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) not in (removable, fixed):
+                continue
+            if os.path.isdir(root):  # False for a card reader with no card in it
+                points.append((Path(root), "SD card / drive"))
+    finally:
+        kernel32.SetErrorMode(old_mode)
+    return points
+
+
 def _looks_like_gopro(path: Path) -> bool:
     return any((path / marker).exists() for marker in GOPRO_MARKERS)
 
 
+MOUNT_TIMEOUT = 3.0  # seconds to wait for one mount point before skipping it
+
+
+# The checks below run in a short-lived helper process. A stuck mount (a hung
+# GVFS/FUSE daemon on Linux, an unreachable drive on Windows) can block any file
+# call on it for a long time, and on Linux a process can't even exit while such a
+# call is pending. In a helper, the tool can stop waiting and carry on; the helper
+# finishes on its own whenever the mount answers.
+_PROBE_SCRIPT = (
+    "import json, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "mod = __import__(sys.argv[2])\n"
+    "print(json.dumps(mod._probe_here(sys.argv[3], sys.argv[4])))\n"
+)
+
+
+def _probe_here(task: str, path: str):
+    """Runs inside the helper process: "list" a folder's subfolders, or "inspect"
+    whether a mount point is a GoPro card or camera."""
+    where = Path(path)
+    if task == "list":
+        return [str(c) for c in _safe_iterdir(where) if c.is_dir()]
+    folders = find_gopro_folders(where)
+    is_gopro = bool(folders) or _looks_like_gopro(where) or "gopro" in where.name.lower()
+    return [str(where.resolve()), [str(f) for f in folders], is_gopro]
+
+
+_ABANDONED: list = []  # helper processes stuck on an unresponsive mount
+
+
+def _probe(task: str, path: Path, timeout: float = MOUNT_TIMEOUT):
+    """Run _probe_here() in a helper process; None if it fails or takes too long."""
+    here = Path(__file__).resolve()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _PROBE_SCRIPT, str(here.parent), here.stem, task, str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            text=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"warning: {path} isn't responding; skipped it.", file=sys.stderr)
+        try:
+            proc.kill()  # takes effect once the mount answers; don't wait for it
+            proc.stdout.close()
+        except OSError:
+            pass
+        _ABANDONED.append(proc)  # keep a reference so it isn't reported as leaked
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
 def detect_devices() -> list[Device]:
     """Return GoPro SD cards and cameras that are currently plugged in."""
-    found: dict[Path, Device] = {}
+    found: dict[str, Device] = {}
     for mount, kind in _mount_points():
-        try:
-            key = mount.resolve()
-        except OSError:
+        checked = _probe("inspect", mount)
+        if not checked:
             continue
-        if key in found:
-            continue
-        folders = find_gopro_folders(mount)
-        if folders or _looks_like_gopro(mount) or "gopro" in mount.name.lower():
-            found[key] = Device(mount, folders, kind)
+        key, folders, is_gopro = checked
+        if is_gopro and key not in found:
+            found[key] = Device(mount, [Path(f) for f in folders], kind)
     return list(found.values())
 
 
@@ -273,6 +365,11 @@ class MediaFile:
     path: Path
     ext: str  # lower case, no dot
     size: int
+    taken: datetime | None = None  # local time, naive; filled in by assign_dates()
+
+    @property
+    def is_photo(self) -> bool:
+        return self.ext in PHOTO_FORMATS
 
 
 def scan(folders: list[Path], formats: list[str]) -> list[MediaFile]:
@@ -288,6 +385,30 @@ def scan(folders: list[Path], formats: list[str]) -> list[MediaFile]:
                     size = 0
                 files.append(MediaFile(entry, ext, size))
     return files
+
+
+def assign_dates(files: list[MediaFile]) -> None:
+    """Give every file the local date and time it was taken.
+
+    Uses the time recorded inside the file (EXIF for photos, the MP4 header for
+    videos), because the card's own file times are often off by the camera's UTC
+    offset. Files with no such time (.WAV, some .THM) take it from the photo or
+    video they belong to (same folder and ID); failing that, the file's time.
+    """
+    by_id: dict[tuple[Path, str], datetime] = {}
+    for f in files:
+        found = capture_time(f.path)
+        if found is not None:
+            f.taken = found.astimezone().replace(tzinfo=None)
+            by_id.setdefault((f.path.parent, media_id(f.path.stem)), f.taken)
+    for f in files:
+        if f.taken is None:
+            f.taken = by_id.get((f.path.parent, media_id(f.path.stem)))
+        if f.taken is None:
+            try:
+                f.taken = datetime.fromtimestamp(f.path.stat().st_mtime)
+            except (OSError, ValueError):
+                f.taken = datetime(1970, 1, 1)
 
 
 def chapter_info(stem: str) -> tuple[str, int] | None:
@@ -852,6 +973,524 @@ def clear_card(paths: list[Path]) -> tuple[int, int]:
 
 
 # --------------------------------------------------------------------------- #
+# Choosing dates
+#
+# A date selection is a list of inclusive (start, end) ranges; None means all.
+# --------------------------------------------------------------------------- #
+
+DATE_HELP = ("Dates can be 2024-12-25, 12-25 (this year), today, yesterday, or 3d (3 days ago).")
+
+
+def parse_date(text: str, today: date | None = None) -> date:
+    today = today or date.today()
+    t = text.strip().lower()
+    if t == "today":
+        return today
+    if t == "yesterday":
+        return today - timedelta(days=1)
+    m = re.fullmatch(r"(\d+)\s*d(?:ays?)?(?:\s*ago)?", t)
+    if m:
+        return today - timedelta(days=int(m.group(1)))
+    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", t)
+    if m:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})", t)
+    if m:
+        return date(today.year, int(m.group(1)), int(m.group(2)))
+    raise ValueError(f"'{text}' isn't a date I understand. {DATE_HELP}")
+
+
+def parse_date_spec(spec: str, today: date | None = None) -> list[tuple[date, date]] | None:
+    """'all' | '2024-12-25' | '2024-12-20..2024-12-25' | '2024-12-20..' | '..2024-12-25'
+    | '2024-12' | '2024' | 'last 7', several separated by commas."""
+    today = today or date.today()
+    ranges: list[tuple[date, date]] = []
+    for part in spec.split(","):
+        p = part.strip().lower()
+        if not p:
+            continue
+        if p in ("all", "everything", "*"):
+            return None
+        m = re.fullmatch(r"last\s*(\d+)(?:\s*days?)?", p)
+        if m:
+            ranges.append((today - timedelta(days=int(m.group(1)) - 1), today))
+            continue
+        if ".." in p or " to " in p:
+            a, b = re.split(r"\.\.|\s+to\s+", p, maxsplit=1)
+            start = parse_date(a, today) if a.strip() else date.min
+            end = parse_date(b, today) if b.strip() else today
+            if start > end:
+                start, end = end, start
+            ranges.append((start, end))
+            continue
+        m = re.fullmatch(r"(\d{4})[-/](\d{1,2})", p)
+        if m and int(m.group(2)) <= 12:
+            y, mo = int(m.group(1)), int(m.group(2))
+            nxt = date(y + (mo == 12), mo % 12 + 1, 1)
+            ranges.append((date(y, mo, 1), nxt - timedelta(days=1)))
+            continue
+        if re.fullmatch(r"\d{4}", p):
+            ranges.append((date(int(p), 1, 1), date(int(p), 12, 31)))
+            continue
+        d = parse_date(p, today)
+        ranges.append((d, d))
+    if not ranges:
+        raise ValueError("no dates given")
+    return ranges
+
+
+def in_ranges(day: date, ranges: list[tuple[date, date]] | None) -> bool:
+    return ranges is None or any(a <= day <= b for a, b in ranges)
+
+
+def describe_ranges(ranges: list[tuple[date, date]] | None) -> str:
+    if ranges is None:
+        return "all dates"
+    out = []
+    for a, b in ranges:
+        if a == b:
+            out.append(f"{a}")
+        elif a == date.min:
+            out.append(f"up to {b}")
+        elif b == date.today():
+            out.append(f"{a} up to today")
+        else:
+            out.append(f"{a} to {b}")
+    return ", ".join(out)
+
+
+def show_date_overview(files: list[MediaFile]) -> None:
+    by_month = Counter(f.taken.strftime("%Y-%m") for f in files)
+    by_day = Counter(f.taken.date() for f in files)
+    months = sorted(by_month)
+    print(f"\nFiles by month ({months[0]} to {months[-1]}):")
+    shown = months[-12:]
+    if len(months) > len(shown):
+        older = sum(by_month[m] for m in months[:-12])
+        print(f"  ... {len(months) - len(shown)} older months, {older} files")
+    for m in shown:
+        days = sum(1 for d in by_day if d.strftime("%Y-%m") == m)
+        print(f"  {m}  {by_month[m]:>6} files on {days:>2} day(s)")
+    recent = sorted(by_day)[-10:]
+    print("Most recent days: " + ", ".join(f"{d} ({by_day[d]})" for d in reversed(recent)))
+
+
+# --------------------------------------------------------------------------- #
+# Full-screen calendar date picker (curses: built in on Linux and macOS; on
+# Windows only with `pip install windows-curses`, otherwise the typed menu is used)
+# --------------------------------------------------------------------------- #
+
+try:
+    import curses
+except ImportError:  # pragma: no cover
+    curses = None  # type: ignore[assignment]
+
+CELL = 6  # width of one day in the calendar
+TYPE_INSTEAD = object()  # the picker's result when the user wants the typed menu
+KEEP_GOING = object()  # what handle() returns for a key that doesn't end the picker
+
+
+def _add_months(d: date, n: int) -> date:
+    y, m = divmod(d.year * 12 + d.month - 1 + n, 12)
+    m += 1
+    last = (date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)).day
+    return date(y, m, min(d.day, last))
+
+
+class DatePicker:
+    """The state and key handling of the calendar; draw() renders it with curses."""
+
+    HELP = [
+        ("arrows", "move"), ("[ ] or PgUp/PgDn", "month"), ("n/p", "next/prev day with files"),
+        ("Space", "pick day"), ("v", "range"), ("m", "whole month"), ("t", "here to today"),
+        ("a", "all"), ("c", "clear"), ("Enter", "done"), ("q", "type dates instead"),
+    ]
+
+    def __init__(self, files: list[MediaFile], today: date | None = None):
+        self.today = today or date.today()
+        self.info: dict[date, list[int]] = {}  # day -> [photos, videos, bytes]
+        for f in files:
+            entry = self.info.setdefault(f.taken.date(), [0, 0, 0])
+            entry[0 if f.is_photo else 1] += 1
+            entry[2] += f.size
+        self.days = sorted(self.info)
+        self.index = {d: i for i, d in enumerate(self.days)}
+        self.cursor = self.days[-1]
+        self.lowest = self.days[0].replace(day=1)
+        self.highest = max(self.today, self.days[-1])
+        self.selected: set[date] = set()
+        self.anchor: date | None = None
+        self.message = ""
+        self.cells: list[tuple[int, int, date]] = []  # (y, x, day) for mouse clicks
+        self.month_rows: dict[int, date] = {}  # y -> month, for clicks in the month list
+
+    # ---- selection ----
+
+    def file_days(self, a: date, b: date) -> list[date]:
+        a, b = min(a, b), max(a, b)
+        return [d for d in self.days if a <= d <= b]
+
+    def toggle(self, days: list[date], what: str) -> None:
+        if not days:
+            self.message = f"No photos or videos {what}."
+        elif all(d in self.selected for d in days):
+            self.selected.difference_update(days)
+        else:
+            self.selected.update(days)
+
+    def month_days(self, d: date) -> list[date]:
+        return [x for x in self.days if (x.year, x.month) == (d.year, d.month)]
+
+    def totals(self, days) -> tuple[int, int]:
+        days = [d for d in days if d in self.info]
+        return (sum(self.info[d][0] + self.info[d][1] for d in days),
+                sum(self.info[d][2] for d in days))
+
+    def ranges(self) -> list[tuple[date, date]] | None:
+        """The selection as date ranges; neighbouring file days merge into one range."""
+        picked = sorted(d for d in self.selected if d in self.info)
+        if len(picked) == len(self.days):
+            return None
+        out: list[tuple[date, date]] = []
+        for d in picked:
+            if out and self.index[d] == self.index[out[-1][1]] + 1:
+                out[-1] = (out[-1][0], d)
+            else:
+                out.append((d, d))
+        return out
+
+    # ---- keys ----
+
+    def move(self, d: date) -> None:
+        self.cursor = min(max(d, self.lowest), self.highest)
+
+    def handle(self, key) -> object:
+        """Process one key. Returns KEEP_GOING, or the result: ranges, None (all) or TYPE_INSTEAD."""
+        self.message = ""
+        k = chr(key) if isinstance(key, int) and 0 <= key < 256 else key
+        c = curses
+        if key in (c.KEY_LEFT,) or k == "h":
+            self.move(self.cursor - timedelta(days=1))
+        elif key in (c.KEY_RIGHT,) or k == "l":
+            self.move(self.cursor + timedelta(days=1))
+        elif key in (c.KEY_UP,) or k == "k":
+            self.move(self.cursor - timedelta(days=7))
+        elif key in (c.KEY_DOWN,) or k == "j":
+            self.move(self.cursor + timedelta(days=7))
+        elif key == c.KEY_PPAGE or k == "[":
+            self.move(_add_months(self.cursor, -1))
+        elif key == c.KEY_NPAGE or k == "]":
+            self.move(_add_months(self.cursor, 1))
+        elif key == c.KEY_HOME:
+            self.move(self.days[0])
+        elif key == c.KEY_END:
+            self.move(self.days[-1])
+        elif k in ("n", "p"):
+            later = k == "n"
+            options = [d for d in self.days if (d > self.cursor if later else d < self.cursor)]
+            if options:
+                self.move(options[0] if later else options[-1])
+            else:
+                self.message = f"No {'later' if later else 'earlier'} days with files."
+        elif k == " ":
+            if self.anchor:
+                self.commit_range()
+            else:
+                self.toggle(self.file_days(self.cursor, self.cursor), f"on {self.cursor}")
+        elif k == "v":
+            if self.anchor:
+                self.commit_range()
+            else:
+                self.anchor = self.cursor
+                self.message = "Move to the other end of the range, then press v or Space."
+        elif k == "\x1b":
+            self.anchor = None
+        elif k == "m":
+            self.toggle(self.month_days(self.cursor), f"in {self.cursor:%B %Y}")
+        elif k == "t":
+            self.toggle(self.file_days(self.cursor, self.highest), f"from {self.cursor} on")
+        elif k == "a":
+            self.toggle(list(self.days), "")
+        elif k == "c":
+            self.selected.clear()
+            self.anchor = None
+        elif k in ("\n", "\r") or key == c.KEY_ENTER:
+            if self.anchor:
+                self.commit_range()
+            if not any(d in self.info for d in self.selected):
+                self.message = "Nothing selected yet: press Space on a day, or a for all."
+                return KEEP_GOING
+            return self.ranges()
+        elif k in ("q", "Q"):
+            return TYPE_INSTEAD
+        return KEEP_GOING
+
+    def commit_range(self) -> None:
+        a, b = sorted((self.anchor, self.cursor))
+        self.anchor = None
+        days = self.file_days(a, b)
+        if days:
+            self.selected.update(days)
+        else:
+            self.message = f"No photos or videos from {a} to {b}."
+
+    def click(self, y: int, x: int, button_state: int) -> object:
+        if button_state & getattr(curses, "BUTTON4_PRESSED", 0):
+            self.move(_add_months(self.cursor, -1))
+            return KEEP_GOING
+        if button_state & getattr(curses, "BUTTON5_PRESSED", 0):
+            self.move(_add_months(self.cursor, 1))
+            return KEEP_GOING
+        if y in self.month_rows:
+            target = self.month_rows[y]
+            self.move(self.month_days(target)[-1])
+            return KEEP_GOING
+        for cy, cx, d in self.cells:
+            if cy <= y <= cy + 1 and cx <= x < cx + CELL:
+                if d == self.cursor:
+                    return self.handle(ord(" "))
+                self.move(d)
+        return KEEP_GOING
+
+    # ---- drawing ----
+
+    def draw(self, scr, colors: dict[str, int]) -> None:
+        import calendar
+        scr.erase()
+        h, w = scr.getmaxyx()
+
+        def put(y: int, x: int, text: str, attr: int = 0) -> None:
+            if 0 <= y < h and x < w - 1:
+                try:
+                    scr.addstr(y, x, text[: w - 1 - x], attr)
+                except curses.error:
+                    pass
+
+        # Key help, wrapped to the window width.
+        help_lines, line = [], ""
+        for key, text in self.HELP:
+            item = f"{key}: {text}   "
+            if line and len(line) + len(item) > w - 2:
+                help_lines.append(line)
+                line = ""
+            line += item
+        help_lines.append(line)
+        needed = 20 + len(help_lines)
+        if h < needed or w < 7 * CELL + 2:
+            put(0, 0, "Window too small for the calendar.")
+            put(1, 0, f"Now {w}x{h}, needs {7 * CELL + 2}x{max(needed, 23)}.")
+            put(2, 0, "Make it bigger, or press q to type dates.")
+            return
+
+        put(0, 1, "Choose the dates to copy", curses.A_BOLD)
+        # A key drawn in the same styles as the calendar.
+        wide = w >= 72
+        x = 1
+        for text, attr in (("Key: ", curses.A_DIM), ("17", colors["files"] | curses.A_BOLD),
+                           (" date with files   " if wide else " date  ", curses.A_DIM),
+                           ("(3)", colors["count"]),
+                           (" photos+videos that day   " if wide else " files  ", curses.A_DIM),
+                           (" 17 ", colors["selected"] | curses.A_BOLD), (" chosen", curses.A_DIM)):
+            put(1, x, text, attr)
+            x += len(text)
+
+        # Month list on the left, when there's room.
+        cal_x = 2
+        self.month_rows = {}
+        if w >= 30 + 7 * CELL + 2:
+            cal_x = 30
+            months = sorted({d.replace(day=1) for d in self.days})
+            cur = self.cursor.replace(day=1)
+            rows = h - 10
+            put(2, 1, "Month      files  chosen", curses.A_UNDERLINE)
+            at = next((i for i, m in enumerate(months) if m >= cur), len(months) - 1)
+            start = max(0, min(at - rows // 2, len(months) - rows))
+            for i, m in enumerate(months[start:start + rows]):
+                y = 3 + i
+                total, _ = self.totals(self.month_days(m))
+                chosen, _ = self.totals(d for d in self.month_days(m) if d in self.selected)
+                attr = curses.A_REVERSE if m == cur else 0
+                put(y, 1, f"{m:%Y-%m}  {total:>9}  {chosen or '':>6} ", attr)
+                self.month_rows[y] = m
+            if start > 0:
+                put(2, 25, "^", curses.A_DIM)
+            if start + rows < len(months):
+                put(3 + rows, 1, f"  ...{len(months) - start - rows} later months", curses.A_DIM)
+
+        # The calendar.
+        y0 = 2
+        put(y0, cal_x, f"{self.cursor:%B %Y}".center(7 * CELL), curses.A_BOLD)
+        put(y0 + 1, cal_x, "".join(d.center(CELL) for d in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")),
+            curses.A_UNDERLINE)
+        lo, hi = sorted((self.anchor, self.cursor)) if self.anchor else (None, None)
+        self.cells = []
+        weeks = calendar.Calendar(0).monthdatescalendar(self.cursor.year, self.cursor.month)
+        for wi, week in enumerate(weeks):
+            y = y0 + 2 + wi * 2
+            for di, d in enumerate(week):
+                x = cal_x + di * CELL
+                if d.month != self.cursor.month:
+                    continue
+                self.cells.append((y, x, d))
+                count = sum(self.info[d][:2]) if d in self.info else 0
+                # The date is bold; the count is in (parentheses) in a lighter style.
+                if lo and lo <= d <= hi:
+                    day_attr, count_attr = colors["range"] | curses.A_BOLD, colors["range"]
+                elif count and d in self.selected:
+                    day_attr, count_attr = colors["selected"] | curses.A_BOLD, colors["selected"]
+                elif count:
+                    day_attr, count_attr = colors["files"] | curses.A_BOLD, colors["count"]
+                else:
+                    day_attr = count_attr = curses.A_DIM
+                number = f"[{d.day:>2}]" if d == self.cursor else f"{d.day:>2}"
+                if d == self.today:
+                    day_attr |= curses.A_UNDERLINE
+                put(y, x, number.center(CELL), day_attr)
+                shown = "" if not count else f"({count})" if count < 1000 else f"({count // 1000}k)"
+                put(y + 1, x, shown.center(CELL), count_attr)
+
+        # Status lines.
+        y = y0 + 2 + 12 + 1
+        if self.cursor in self.info:
+            p, v, size = self.info[self.cursor]
+            state = "  (selected)" if self.cursor in self.selected else ""
+            day_text = f"{p} photo{'s' * (p != 1)}, {v} video{'s' * (v != 1)}, {human_size(size)}{state}"
+        else:
+            day_text = "no photos or videos"
+        put(y, 1, f"{self.cursor:%a %d %b %Y}: {day_text}")
+        n_files, n_bytes = self.totals(self.selected)
+        n_days = sum(1 for d in self.selected if d in self.info)
+        summary = (f"Chosen: {n_files} files ({human_size(n_bytes)}) on {n_days} day(s)"
+                   if n_files else "Chosen: nothing yet")
+        put(y + 1, 1, summary, curses.A_BOLD)
+        if self.message:
+            put(y + 2, 1, self.message, colors["message"])
+        elif self.anchor:
+            put(y + 2, 1, f"Range from {self.anchor}: move, then v or Space to pick it, "
+                          "Esc to cancel", colors["message"])
+        for i, text in enumerate(help_lines):
+            put(y + 3 + i, 1, text, curses.A_DIM)
+
+
+def _run_picker(scr, picker: DatePicker) -> object:
+    curses.curs_set(0)
+    scr.keypad(True)
+    colors = {"files": curses.A_BOLD, "count": curses.A_DIM, "selected": curses.A_REVERSE,
+              "range": curses.A_STANDOUT, "message": curses.A_BOLD}
+    if curses.has_colors():
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        curses.init_pair(1, curses.COLOR_GREEN, bg)
+        curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_GREEN)
+        curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        curses.init_pair(4, curses.COLOR_YELLOW, bg)
+        curses.init_pair(5, curses.COLOR_CYAN, bg)
+        colors = {"files": curses.color_pair(1), "count": curses.color_pair(5),
+                  "selected": curses.color_pair(2),
+                  "range": curses.color_pair(3), "message": curses.color_pair(4) | curses.A_BOLD}
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    while True:
+        picker.draw(scr, colors)
+        scr.refresh()
+        key = scr.getch()
+        if key == curses.KEY_RESIZE:
+            continue
+        if key == curses.KEY_MOUSE:
+            try:
+                _, x, y, _, state = curses.getmouse()
+            except curses.error:
+                continue
+            result = picker.click(y, x, state)
+        else:
+            result = picker.handle(key)
+        if result is not KEEP_GOING:
+            return result
+
+
+def pick_dates_calendar(files: list[MediaFile]) -> object:
+    """Show the calendar; returns ranges, None (all dates) or TYPE_INSTEAD."""
+    os.environ.setdefault("ESCDELAY", "25")  # make Esc respond quickly
+    return curses.wrapper(_run_picker, DatePicker(files))
+
+
+def prompt_dates(files: list[MediaFile], use_calendar: bool = True) -> list[tuple[date, date]] | None:
+    if use_calendar and curses is not None and sys.stdout.isatty():
+        try:
+            ranges = pick_dates_calendar(files)
+        except curses.error:
+            ranges = TYPE_INSTEAD
+        if ranges is not TYPE_INSTEAD:
+            picked = [f for f in files if in_ranges(f.taken.date(), ranges)]
+            print(f"\nDates: {len(picked)} files ({human_size(sum(f.size for f in picked))}) "
+                  f"from {describe_ranges(ranges)}.")
+            return ranges  # type: ignore[return-value]
+    show_date_overview(files)
+    newest = max(f.taken.date() for f in files)
+    while True:
+        print("\nWhich dates should be copied?")
+        choice = choose("Dates", [
+            f"Everything ({len(files)} files)",
+            "One day",
+            "From a day up to today",
+            "Between two days",
+            "The last N days",
+            "Several days or ranges (e.g. 2024-12-25, 2025-01-01..2025-01-03, 2024-11)",
+        ])
+        if choice in (2, 3, 4):
+            print(f"  {DATE_HELP}")
+        try:
+            if choice == 1:
+                ranges = None
+            elif choice == 2:
+                d = parse_date(ask("Day", str(newest)))
+                ranges = [(d, d)]
+            elif choice == 3:
+                d = parse_date(ask("From", str(newest)))
+                ranges = [(d, date.today())]
+            elif choice == 4:
+                a = parse_date(ask("From", str(newest.replace(day=1))))
+                b = parse_date(ask("To", str(date.today())))
+                ranges = [(min(a, b), max(a, b))]
+            elif choice == 5:
+                n = ask("How many days (today counts as one)", "7")
+                if not n.isdigit() or int(n) < 1:
+                    raise ValueError("Please enter a whole number of days.")
+                ranges = parse_date_spec(f"last {n}")
+            else:
+                print("  Separate with commas. A..B is a range, A.. means up to today, "
+                      "2024-11 a whole month.")
+                ranges = parse_date_spec(ask("Dates"))
+        except ValueError as e:
+            print(f"  {e}")
+            continue
+        picked = [f for f in files if in_ranges(f.taken.date(), ranges)]
+        if not picked:
+            print(f"  No photos or videos from {describe_ranges(ranges)}. Choose again.")
+            continue
+        print(f"  {len(picked)} files ({human_size(sum(f.size for f in picked))}) "
+              f"from {describe_ranges(ranges)}.")
+        return ranges
+
+
+
+def ask_dates(files: list[MediaFile], use_calendar: bool = True) -> list[tuple[date, date]] | None:
+    """Interactive mode: copy every date (the default), or open the date chooser."""
+    days = Counter(f.taken.date() for f in files)
+    if len(days) <= 1:
+        return None  # nothing to choose between
+    first, last = min(days), max(days)
+    print(f"\nThe files were taken on {len(days)} different days, {first} to {last}.")
+    how = "calendar" if use_calendar and curses is not None and sys.stdout.isatty() else "list"
+    choice = choose("Dates", [f"All dates ({len(files)} files)",
+                              f"Choose dates (opens a {how}: one day, a range, up to today, ...)"])
+    return None if choice == 1 else prompt_dates(files, use_calendar)
+
+
+# --------------------------------------------------------------------------- #
 # Argument handling and interactive prompts
 # --------------------------------------------------------------------------- #
 
@@ -981,8 +1620,14 @@ def build_parser() -> argparse.ArgumentParser:
         description="Copy full-quality files (MP4, JPG, GPR, WAV) from a GoPro camera or SD "
                     "card, skipping the .LRV and .THM preview clutter. Run with no arguments "
                     "for interactive mode.",
-        epilog="examples:\n"
+        epilog="date specs (for --dates):\n"
+               "  2024-12-25            one day\n"
+               "  2024-12-20..2024-12-25  a range      2024-12-20..   up to today\n"
+               "  2024-12  2024         a month, a year   last 7       the last 7 days\n"
+               "  several, separated by commas; today, yesterday, 3d (3 days ago) work too\n\n"
+               "examples:\n"
                "  actioncam-collect E:\\ D:\\Footage\\Trip\n"
+               "  actioncam-collect E:\\ D:\\Footage --dates 2026-12-17.. -y\n"
                "  actioncam-collect /media/me/GOPRO ~/Videos/gopro -f mp4,gpr --create\n"
                "  actioncam-collect /Volumes/Untitled ~/Movies/GoPro --by type --dry-run",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -994,6 +1639,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-f", "--formats", metavar="LIST",
                    help="comma-separated: mp4,jpg,gpr,wav (default: all four). "
                         "Also accepts lrv,thm, or 'everything' for all six.")
+    p.add_argument("-d", "--dates", metavar="SPEC",
+                   help="copy only files taken on these dates (see below). Default: all; "
+                        "interactive mode asks")
+    p.add_argument("--no-calendar", action="store_true",
+                   help="choose dates with typed answers instead of the calendar")
     p.add_argument("--by", dest="organize", choices=("flat", "media", "type", "folder"),
                    help="layout in the destination: flat (all in one folder; the default "
                         "when not asked), media (Photos/ and Videos/), type (MP4/, JPG/ ...), "
@@ -1017,6 +1667,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:  # e.g. Windows output redirected to a file in a legacy code page
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = build_parser().parse_args(argv)
     interactive = sys.stdin.isatty() and not args.yes
 
@@ -1084,6 +1739,25 @@ def main(argv: list[str] | None = None) -> int:
     if not files:
         print(f"Nothing to copy: no {', '.join('.' + x.upper() for x in formats)} files found.")
         return 0
+
+    # ---- dates ----
+    ranges = None
+    if args.dates:
+        try:
+            ranges = parse_date_spec(args.dates)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    if args.dates or interactive:
+        assign_dates(files)
+        if not args.dates:
+            ranges = ask_dates(files, use_calendar=not args.no_calendar)
+        files = [f for f in files if in_ranges(f.taken.date(), ranges)]
+        if not files:
+            print(f"Nothing to copy: no files from {describe_ranges(ranges)}.")
+            return 0
+        if ranges is not None:
+            print(f"Dates: {describe_ranges(ranges)}")
 
     # ---- summary ----
     by_ext: dict[str, list[MediaFile]] = defaultdict(list)
