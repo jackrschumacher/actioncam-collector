@@ -1491,6 +1491,124 @@ def ask_dates(files: list[MediaFile], use_calendar: bool = True) -> list[tuple[d
 
 
 # --------------------------------------------------------------------------- #
+# Choosing hours of the day
+#
+# An hour selection is a list of (start, end) minutes since midnight, where the
+# end itself is not included; None means the whole day.
+# --------------------------------------------------------------------------- #
+
+HOURS_HELP = ("Hours can be 9-12 (9:00 up to 12:00), 14 (14:00 up to 15:00), 14:30.. (from then "
+              "on), ..10 (before 10:00), 2pm-4:30pm, or several separated by commas.")
+
+
+def _parse_time(text: str, suffix: str = "") -> int:
+    """'14', '14:30', '2pm', '2:30 pm' -> minutes since midnight."""
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", text.strip().lower())
+    if m:
+        hour, minute, half = int(m.group(1)), int(m.group(2) or 0), m.group(3) or suffix
+        if half and 1 <= hour <= 12:
+            hour = hour % 12 + (12 if half == "pm" else 0)
+        elif half:
+            hour = 99  # e.g. 14pm
+        if minute < 60 and hour * 60 + minute <= 24 * 60:
+            return hour * 60 + minute
+    raise ValueError(f"'{text.strip()}' isn't a time I understand. {HOURS_HELP}")
+
+
+def parse_hours_spec(spec: str) -> list[tuple[int, int]] | None:
+    """'all' | '9-12' | '14' | '14:30..' | '..10' | '2pm-4pm', several separated by commas."""
+    ranges: list[tuple[int, int]] = []
+    for part in spec.lower().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part in ("all", "everything", "*"):
+            return None
+        ends = re.split(r"\s*(?:\.\.|-|\bto\b)\s*", part, maxsplit=1)
+        if len(ends) == 1:
+            start = _parse_time(part)
+            if ":" in part or start == 24 * 60:
+                raise ValueError(f"'{part}' needs an end time too. {HOURS_HELP}")
+            ranges.append((start, start + 60))
+            continue
+        a, b = ends
+        if not a and not b:
+            raise ValueError(f"'{part}' has no times in it. {HOURS_HELP}")
+        end = (_parse_time(b) or 24 * 60) if b else 24 * 60  # ending at 0:00 means midnight
+        start = _parse_time(a) if a else 0
+        half = re.search(r"(am|pm)$", b)
+        if a and half and not re.search(r"(am|pm)$", a):
+            # "2-4pm" means 2pm, but "11-2pm" means 11am.
+            start = _parse_time(a, half.group(1))
+            if start >= end:
+                start = _parse_time(a, "am")
+        if start >= end:
+            raise ValueError(f"In '{part}', the end must be later than the start.")
+        ranges.append((start, end))
+    if not ranges:
+        raise ValueError(f"No hours given. {HOURS_HELP}")
+    return ranges
+
+
+def _clock(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def describe_hours(hours: list[tuple[int, int]] | None) -> str:
+    if hours is None:
+        return "the whole day"
+    return ", ".join(f"{_clock(a)} to {_clock(b)}" for a, b in hours)
+
+
+def filter_hours(files: list[MediaFile], hours: list[tuple[int, int]] | None) -> list[MediaFile]:
+    """The files taken in `hours`. A recording split into chapters counts as taken
+    when its first chapter started, so it's never cut in half."""
+    if hours is None:
+        return files
+
+    def recording(f: MediaFile):
+        info = None if f.is_photo else chapter_info(f.path.stem)
+        return (f.path.parent, f.taken.date(), info[0][-4:]) if info else None
+
+    started: dict[tuple, datetime] = {}
+    for f in files:
+        key = recording(f)
+        if key:
+            started[key] = min(f.taken, started.get(key, f.taken))
+    kept = []
+    for f in files:
+        when = started.get(recording(f), f.taken)
+        minute = when.hour * 60 + when.minute
+        if any(a <= minute < b for a, b in hours):
+            kept.append(f)
+    return kept
+
+
+def ask_hours(files: list[MediaFile]) -> list[tuple[int, int]] | None:
+    """Interactive mode, when all the files are from one day: offer to narrow by hour."""
+    if len(files) < 2 or len({f.taken.date() for f in files}) != 1:
+        return None
+    photos = Counter(f.taken.hour for f in files if f.is_photo)
+    videos = Counter(f.taken.hour for f in files if not f.is_photo)
+    print(f"\nFiles on {files[0].taken.date()} by hour:")
+    print("  Hour           Photos  Videos")
+    for hour in sorted(set(photos) | set(videos)):
+        print(f"  {hour:02d}:00-{hour:02d}:59  {photos[hour]:>7} {videos[hour]:>7}")
+    print("Press Enter for the whole day, or type the hours to copy.")
+    print(f"  {HOURS_HELP}")
+    while True:
+        try:
+            hours = parse_hours_spec(ask("Hours", "all"))
+        except ValueError as e:
+            print(f"  {e}")
+            continue
+        picked = filter_hours(files, hours)
+        if picked:
+            return hours
+        print(f"  No files from {describe_hours(hours)}. Choose again.")
+
+
+# --------------------------------------------------------------------------- #
 # Argument handling and interactive prompts
 # --------------------------------------------------------------------------- #
 
@@ -1642,6 +1760,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-d", "--dates", metavar="SPEC",
                    help="copy only files taken on these dates (see below). Default: all; "
                         "interactive mode asks")
+    p.add_argument("--hours", metavar="SPEC",
+                   help="copy only files taken at these times of day, on every chosen date: "
+                        "9-12, 14, 14:30.., ..10, 2pm-4pm, or several separated by commas. "
+                        "Interactive mode asks when the files are all from one day")
     p.add_argument("--no-calendar", action="store_true",
                    help="choose dates with typed answers instead of the calendar")
     p.add_argument("--by", dest="organize", choices=("flat", "media", "type", "folder"),
@@ -1741,7 +1863,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # ---- dates ----
-    ranges = None
+    ranges = hours = None
+    if args.hours:
+        try:
+            hours = parse_hours_spec(args.hours)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     if args.dates:
         try:
             ranges = parse_date_spec(args.dates)
@@ -1758,6 +1886,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if ranges is not None:
             print(f"Dates: {describe_ranges(ranges)}")
+
+    # ---- hours ----
+    if args.hours or interactive:
+        if files[0].taken is None:
+            assign_dates(files)
+        if not args.hours:
+            hours = ask_hours(files)
+        files = filter_hours(files, hours)
+        if not files:
+            print(f"Nothing to copy: no files from {describe_hours(hours)}.")
+            return 0
+        if hours is not None:
+            print(f"Hours: {describe_hours(hours)}, {len(files)} files")
 
     # ---- summary ----
     by_ext: dict[str, list[MediaFile]] = defaultdict(list)

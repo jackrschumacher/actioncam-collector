@@ -47,6 +47,8 @@ If the photos and videos were taken on more than one day, it asks whether to cop
 
 If you press `q`, if the terminal is too small, or if you pass `--no-calendar`, it asks in plain text instead: everything, one day, from a day up to today, between two days, the last N days, or several days and ranges such as `2026-12-15, 2026-12-17..2026-12-19, 2026-11`. Dates can be `2026-12-25`, `12-25` (this year), `today`, `yesterday` or `3d` (3 days ago).
 
+If the files left are all from one day, it then lists how many photos and videos were taken in each hour and asks which hours to copy. Press Enter for the whole day, or type `9-12` (9:00 up to, not including, 12:00), `14` (that hour), `14:30..` (from then on), `..10` (before 10:00), `2pm-4:30pm`, or several separated by commas. A long recording split into chapters goes by when it started, so it's never cut in half.
+
 Each file's date is when it was taken, read from inside the file (EXIF for photos, the MP4 header for videos), not the card's file time, which is often hours off. A `.WAV` takes its date from the video it belongs to.
 
 In the source and destination prompts, **Tab completes paths** on Linux and macOS. On Windows, run `pip install pyreadline3` to get it there too.
@@ -70,6 +72,7 @@ actioncam-collect E:\ D:\Footage --dates "2026-12-15, 2026-12-17" --clear-card -
 | `-c, --create, -y` | Create the destination without asking and skip the confirmation |
 | `--fix-dates FOLDER` | Set already-copied files' modified times to when they were taken, then exit |
 | `-d, --dates SPEC` | Copy only files taken on these dates: `2026-12-25`, `A..B`, `A..` (up to today), `..B`, `2026-12`, `2026`, `last 7`, or several separated by commas. Default: all dates; interactive mode asks |
+| `--hours SPEC` | Copy only files taken at these times of day, on every chosen date: `9-12`, `14`, `14:30..`, `..10`, `2pm-4pm`, or several separated by commas |
 | `--no-calendar` | Choose dates by typing them instead of with the calendar |
 | `-l, --list` | List the GoPro cards and cameras that are plugged in |
 | `-n, --dry-run` | Show what would be copied, without copying anything |
