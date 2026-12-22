@@ -26,6 +26,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import List, Optional, Tuple
 
 __version__ = "1.0.0"
 
@@ -1100,19 +1101,27 @@ def _add_months(d: date, n: int) -> date:
 class DatePicker:
     """The state and key handling of the calendar; draw() renders it with curses."""
 
+    HOURS_KEYS = [
+        ("arrows", "move"), ("n/p", "next/prev hour with files"), ("Space", "pick hour"),
+        ("v", "range"), ("t", "here to midnight"), ("a or c", "whole day"),
+        ("Tab", "back to dates"), ("Enter", "done"), ("q", "type instead"),
+    ]
     HELP = [
         ("arrows", "move"), ("[ ] or PgUp/PgDn", "month"), ("n/p", "next/prev day with files"),
         ("Space", "pick day"), ("v", "range"), ("m", "whole month"), ("t", "here to today"),
         ("a", "all"), ("c", "clear"), ("Enter", "done"), ("q", "type dates instead"),
     ]
 
-    def __init__(self, files: list[MediaFile], today: date | None = None):
+    def __init__(self, files: list[MediaFile], today: date | None = None, with_hours: bool = True):
         self.today = today or date.today()
         self.info: dict[date, list[int]] = {}  # day -> [photos, videos, bytes]
-        for f in files:
-            entry = self.info.setdefault(f.taken.date(), [0, 0, 0])
-            entry[0 if f.is_photo else 1] += 1
-            entry[2] += f.size
+        self.by_hour: dict[tuple[date, int], list[int]] = {}  # (day, hour) -> the same
+        for f, start in zip(files, start_times(files)):
+            day = f.taken.date()
+            for entry in (self.info.setdefault(day, [0, 0, 0]),
+                          self.by_hour.setdefault((day, start.hour), [0, 0, 0])):
+                entry[0 if f.is_photo else 1] += 1
+                entry[2] += f.size
         self.days = sorted(self.info)
         self.index = {d: i for i, d in enumerate(self.days)}
         self.cursor = self.days[-1]
@@ -1123,6 +1132,19 @@ class DatePicker:
         self.message = ""
         self.cells: list[tuple[int, int, date]] = []  # (y, x, day) for mouse clicks
         self.month_rows: dict[int, date] = {}  # y -> month, for clicks in the month list
+        # Hours of the day, applied to every chosen day. None chosen means the whole day.
+        self.with_hours = with_hours
+        self.hours_shown = with_hours  # draw() clears it when the window has no room
+        self.hours: set[int] = set()
+        self.hour_cursor = 0
+        self.hour_anchor: int | None = None
+        self.hour_cols = 6
+        self.hour_cells: list[tuple[int, int, int, int, int]] = []  # (y, x, height, width, hour)
+        self.in_hours = False  # whether the keys act on the hours or on the calendar
+        if len(self.days) == 1:  # only the hours are left to choose
+            self.selected.add(self.days[0])
+            if with_hours:
+                self.enter_hours()
 
     # ---- selection ----
 
@@ -1142,9 +1164,35 @@ class DatePicker:
         return [x for x in self.days if (x.year, x.month) == (d.year, d.month)]
 
     def totals(self, days) -> tuple[int, int]:
+        """Number of files and bytes on `days`, ignoring the chosen hours."""
         days = [d for d in days if d in self.info]
         return (sum(self.info[d][0] + self.info[d][1] for d in days),
                 sum(self.info[d][2] for d in days))
+
+    def chosen_totals(self, days) -> tuple[int, int]:
+        """The same, counting only the chosen hours."""
+        if not self.hours:
+            return self.totals(days)
+        found = [self.by_hour[d, h] for d in days for h in self.hours if (d, h) in self.by_hour]
+        return sum(e[0] + e[1] for e in found), sum(e[2] for e in found)
+
+    def hour_info(self, hour: int) -> list[int]:
+        """[photos, videos, bytes] in this hour on the chosen days, or the cursor's day if none."""
+        found = [self.by_hour[d, hour] for d in (self.selected or {self.cursor})
+                 if (d, hour) in self.by_hour]
+        return [sum(e[i] for e in found) for i in range(3)]
+
+    def hour_ranges(self) -> list[tuple[int, int]] | None:
+        """The chosen hours as an hour selection; neighbouring hours merge into one range."""
+        if len(self.hours) in (0, 24):
+            return None
+        out: list[tuple[int, int]] = []
+        for h in sorted(self.hours):
+            if out and out[-1][1] == h * 60:
+                out[-1] = (out[-1][0], h * 60 + 60)
+            else:
+                out.append((h * 60, h * 60 + 60))
+        return out
 
     def ranges(self) -> list[tuple[date, date]] | None:
         """The selection as date ranges; neighbouring file days merge into one range."""
@@ -1165,11 +1213,20 @@ class DatePicker:
         self.cursor = min(max(d, self.lowest), self.highest)
 
     def handle(self, key) -> object:
-        """Process one key. Returns KEEP_GOING, or the result: ranges, None (all) or TYPE_INSTEAD."""
+        """Process one key. Returns KEEP_GOING, TYPE_INSTEAD, or the result: (dates, hours)."""
         self.message = ""
         k = chr(key) if isinstance(key, int) and 0 <= key < 256 else key
         c = curses
-        if key in (c.KEY_LEFT,) or k == "h":
+        if k == "\t" or key == c.KEY_BTAB:
+            if self.in_hours:
+                self.leave_hours()
+            elif self.hours_shown:
+                self.enter_hours()
+            elif self.with_hours:
+                self.message = "Make the window bigger to choose hours here."
+        elif self.in_hours and k not in ("\n", "\r", "q", "Q") and key != c.KEY_ENTER:
+            self.handle_hours(key, k)
+        elif key in (c.KEY_LEFT,) or k == "h":
             self.move(self.cursor - timedelta(days=1))
         elif key in (c.KEY_RIGHT,) or k == "l":
             self.move(self.cursor + timedelta(days=1))
@@ -1217,13 +1274,82 @@ class DatePicker:
         elif k in ("\n", "\r") or key == c.KEY_ENTER:
             if self.anchor:
                 self.commit_range()
+            if self.hour_anchor is not None:
+                self.commit_hours()
             if not any(d in self.info for d in self.selected):
                 self.message = "Nothing selected yet: press Space on a day, or a for all."
                 return KEEP_GOING
-            return self.ranges()
+            if not self.chosen_totals(self.selected)[0]:
+                self.message = "No photos or videos in those hours on the chosen dates."
+                return KEEP_GOING
+            return self.ranges(), self.hour_ranges()
         elif k in ("q", "Q"):
             return TYPE_INSTEAD
         return KEEP_GOING
+
+    def enter_hours(self) -> None:
+        if self.anchor:
+            self.commit_range()
+        self.in_hours = True
+        if not any(self.hour_info(self.hour_cursor)):
+            self.hour_cursor = next((h for h in range(24) if any(self.hour_info(h))),
+                                    self.hour_cursor)
+
+    def leave_hours(self) -> None:
+        self.in_hours = False
+        self.hour_anchor = None
+
+    def handle_hours(self, key, k) -> None:
+        """Process a key pressed while in the hours, other than Tab, Enter and q."""
+        c = curses
+        steps = {c.KEY_LEFT: -1, "h": -1, c.KEY_RIGHT: 1, "l": 1,
+                 c.KEY_UP: -self.hour_cols, "k": -self.hour_cols,
+                 c.KEY_DOWN: self.hour_cols, "j": self.hour_cols}
+        step = steps.get(key) or steps.get(k)
+        if step:
+            if 0 <= self.hour_cursor + step < 24:
+                self.hour_cursor += step
+        elif key == c.KEY_HOME:
+            self.hour_cursor = 0
+        elif key == c.KEY_END:
+            self.hour_cursor = 23
+        elif k in ("n", "p"):
+            later = range(self.hour_cursor + 1, 24)
+            earlier = range(self.hour_cursor - 1, -1, -1)
+            found = next((h for h in (later if k == "n" else earlier) if any(self.hour_info(h))),
+                         None)
+            if found is None:
+                self.message = f"No {'later' if k == 'n' else 'earlier'} hours with files."
+            else:
+                self.hour_cursor = found
+        elif k in (" ", "v") and self.hour_anchor is not None:
+            self.commit_hours()
+        elif k == " ":
+            self.toggle_hours({self.hour_cursor})
+        elif k == "v":
+            self.hour_anchor = self.hour_cursor
+        elif k == "t":
+            self.toggle_hours(set(range(self.hour_cursor, 24)))
+        elif k in ("a", "c"):
+            self.hours.clear()
+            self.hour_anchor = None
+        elif k == "\x1b":
+            if self.hour_anchor is None:
+                self.leave_hours()
+            self.hour_anchor = None
+
+    def toggle_hours(self, hours: set[int]) -> None:
+        if hours <= self.hours:
+            self.hours -= hours
+            return
+        self.hours |= hours
+        if not self.selected and self.cursor in self.info:
+            self.selected.add(self.cursor)  # the hours shown were this day's
+
+    def commit_hours(self) -> None:
+        a, b = sorted((self.hour_anchor, self.hour_cursor))
+        self.hour_anchor = None
+        self.toggle_hours(set(range(a, b + 1)) - self.hours)  # a range only ever adds
 
     def commit_range(self) -> None:
         a, b = sorted((self.anchor, self.cursor))
@@ -1241,12 +1367,22 @@ class DatePicker:
         if button_state & getattr(curses, "BUTTON5_PRESSED", 0):
             self.move(_add_months(self.cursor, 1))
             return KEEP_GOING
-        if y in self.month_rows:
+        for cy, cx, height, width, hour in self.hour_cells:
+            if cy <= y < cy + height and cx <= x < cx + width:
+                if self.in_hours and hour == self.hour_cursor:
+                    return self.handle(ord(" "))
+                if not self.in_hours:
+                    self.enter_hours()
+                self.hour_cursor = hour
+                return KEEP_GOING
+        if y in self.month_rows and x < 28:
+            self.leave_hours()
             target = self.month_rows[y]
             self.move(self.month_days(target)[-1])
             return KEEP_GOING
         for cy, cx, d in self.cells:
             if cy <= y <= cy + 1 and cx <= x < cx + CELL:
+                self.leave_hours()
                 if d == self.cursor:
                     return self.handle(ord(" "))
                 self.move(d)
@@ -1268,7 +1404,10 @@ class DatePicker:
 
         # Key help, wrapped to the window width.
         help_lines, line = [], ""
-        for key, text in self.HELP:
+        keys = self.HOURS_KEYS if self.in_hours else self.HELP
+        if self.with_hours and not self.in_hours:
+            keys = keys[:-2] + [("Tab", "choose hours")] + keys[-2:]
+        for key, text in keys:
             item = f"{key}: {text}   "
             if line and len(line) + len(item) > w - 2:
                 help_lines.append(line)
@@ -1276,13 +1415,26 @@ class DatePicker:
             line += item
         help_lines.append(line)
         needed = 20 + len(help_lines)
+        self.hour_cells = []
         if h < needed or w < 7 * CELL + 2:
+            self.hours_shown = False
+            self.leave_hours()
             put(0, 0, "Window too small for the calendar.")
             put(1, 0, f"Now {w}x{h}, needs {7 * CELL + 2}x{max(needed, 23)}.")
             put(2, 0, "Make it bigger, or press q to type dates.")
             return
 
-        put(0, 1, "Choose the dates to copy", curses.A_BOLD)
+        # The hours go right of the calendar, else under the month list, else under the calendar.
+        month_list = w >= 30 + 7 * CELL + 2
+        beside = self.with_hours and w >= 30 + 7 * CELL + 3 + 4 * CELL + 1
+        below_months = self.with_hours and month_list and not beside
+        below_calendar = self.with_hours and not month_list and h >= needed + 4
+        self.hours_shown = beside or below_months or below_calendar
+        if not self.hours_shown and self.in_hours:
+            self.leave_hours()
+
+        put(0, 1, f"Choose the dates {'and hours ' if self.hours_shown else ''}to copy",
+            curses.A_BOLD)
         # A key drawn in the same styles as the calendar.
         wide = w >= 72
         x = 1
@@ -1297,18 +1449,18 @@ class DatePicker:
         # Month list on the left, when there's room.
         cal_x = 2
         self.month_rows = {}
-        if w >= 30 + 7 * CELL + 2:
+        if month_list:
             cal_x = 30
             months = sorted({d.replace(day=1) for d in self.days})
             cur = self.cursor.replace(day=1)
-            rows = h - 10
+            rows = 8 if below_months else 13
             put(2, 1, "Month      files  chosen", curses.A_UNDERLINE)
             at = next((i for i, m in enumerate(months) if m >= cur), len(months) - 1)
             start = max(0, min(at - rows // 2, len(months) - rows))
             for i, m in enumerate(months[start:start + rows]):
                 y = 3 + i
                 total, _ = self.totals(self.month_days(m))
-                chosen, _ = self.totals(d for d in self.month_days(m) if d in self.selected)
+                chosen, _ = self.chosen_totals(d for d in self.month_days(m) if d in self.selected)
                 attr = curses.A_REVERSE if m == cur else 0
                 put(y, 1, f"{m:%Y-%m}  {total:>9}  {chosen or '':>6} ", attr)
                 self.month_rows[y] = m
@@ -1349,27 +1501,83 @@ class DatePicker:
                 shown = "" if not count else f"({count})" if count < 1000 else f"({count // 1000}k)"
                 put(y + 1, x, shown.center(CELL), count_attr)
 
+        # The hours.
+        if beside:
+            self.draw_hours(put, colors, y0, cal_x + 7 * CELL + 3, cols=4, width=CELL, counts=True)
+        elif below_months:
+            self.draw_hours(put, colors, 12, 1, cols=6, width=4)
+        elif below_calendar:
+            self.draw_hours(put, colors, y0 + 15, cal_x, cols=12, width=3)
+
         # Status lines.
-        y = y0 + 2 + 12 + 1
-        if self.cursor in self.info:
+        y = y0 + 2 + 12 + 1 + (4 if below_calendar else 0)
+        if self.in_hours:
+            p, v, size = self.hour_info(self.hour_cursor)
+            n = len(self.selected)
+            where = f"{next(iter(self.selected), self.cursor):%d %b}" if n < 2 else f"{n} days"
+            put(y, 1, f"{self.hour_cursor:02d}:00-{self.hour_cursor:02d}:59, {where}: "
+                      f"{p} photo{'s' * (p != 1)}, {v} video{'s' * (v != 1)}, {human_size(size)}")
+            day_text = ""
+        elif self.cursor in self.info:
             p, v, size = self.info[self.cursor]
             state = "  (selected)" if self.cursor in self.selected else ""
             day_text = f"{p} photo{'s' * (p != 1)}, {v} video{'s' * (v != 1)}, {human_size(size)}{state}"
         else:
             day_text = "no photos or videos"
-        put(y, 1, f"{self.cursor:%a %d %b %Y}: {day_text}")
-        n_files, n_bytes = self.totals(self.selected)
+        if not self.in_hours:
+            put(y, 1, f"{self.cursor:%a %d %b %Y}: {day_text}")
+        n_files, n_bytes = self.chosen_totals(self.selected)
         n_days = sum(1 for d in self.selected if d in self.info)
         summary = (f"Chosen: {n_files} files ({human_size(n_bytes)}) on {n_days} day(s)"
-                   if n_files else "Chosen: nothing yet")
+                   if n_files or n_days else "Chosen: nothing yet")
+        if self.hours:
+            summary += f", {describe_hours(self.hour_ranges())}"
         put(y + 1, 1, summary, curses.A_BOLD)
         if self.message:
             put(y + 2, 1, self.message, colors["message"])
         elif self.anchor:
             put(y + 2, 1, f"Range from {self.anchor}: move, then v or Space to pick it, "
                           "Esc to cancel", colors["message"])
+        elif self.hour_anchor is not None:
+            put(y + 2, 1, f"Hours from {self.hour_anchor:02d}:00: move, then v or Space to pick "
+                          "them, Esc to cancel", colors["message"])
         for i, text in enumerate(help_lines):
             put(y + 3 + i, 1, text, curses.A_DIM)
+
+    def draw_hours(self, put, colors: dict[str, int], y0: int, x0: int, cols: int, width: int,
+                   counts: bool = False) -> None:
+        """The 24 hours as a grid, with the number of files under each if `counts`."""
+        self.hour_cols = cols
+        height = 2 if counts else 1
+        title = "Hours" if self.hours else "Hours: whole day"
+        put(y0, x0, title.center(cols * width) if counts else title.ljust(cols * width),
+            curses.A_BOLD | (curses.A_REVERSE if self.in_hours else curses.A_UNDERLINE))
+        lo = hi = -1
+        if self.hour_anchor is not None:
+            lo, hi = sorted((self.hour_anchor, self.hour_cursor))
+        for hour in range(24):
+            y = y0 + (2 if counts else 1) + hour // cols * height
+            x = x0 + hour % cols * width
+            self.hour_cells.append((y, x, height, width, hour))
+            count = sum(self.hour_info(hour)[:2])
+            if lo <= hour <= hi:
+                attr = count_attr = colors["range"]
+            elif hour in self.hours:
+                attr = count_attr = colors["selected"]
+            elif count:
+                attr, count_attr = colors["files"], colors["count"]
+            else:
+                attr = count_attr = curses.A_DIM
+            if count:
+                attr |= curses.A_BOLD
+            text = f"{hour:02d}"
+            if self.in_hours and hour == self.hour_cursor:
+                attr |= curses.A_REVERSE if width < 4 else 0
+                text = f"[{text}]" if width >= 4 else text
+            put(y, x, text.center(width), attr)
+            if counts:
+                shown = "" if not count else f"({count})" if count < 1000 else f"({count // 1000}k)"
+                put(y + 1, x, shown.center(width), count_attr)
 
 
 def _run_picker(scr, picker: DatePicker) -> object:
@@ -1411,23 +1619,43 @@ def _run_picker(scr, picker: DatePicker) -> object:
             return result
 
 
-def pick_dates_calendar(files: list[MediaFile]) -> object:
-    """Show the calendar; returns ranges, None (all dates) or TYPE_INSTEAD."""
+DateRanges = Optional[List[Tuple[date, date]]]
+HourRanges = Optional[List[Tuple[int, int]]]
+
+
+def calendar_available(use_calendar: bool = True) -> bool:
+    return use_calendar and curses is not None and sys.stdout.isatty()
+
+
+def pick_dates_calendar(files: list[MediaFile], with_hours: bool = True) -> object:
+    """Show the calendar; returns (dates, hours) or TYPE_INSTEAD."""
     os.environ.setdefault("ESCDELAY", "25")  # make Esc respond quickly
-    return curses.wrapper(_run_picker, DatePicker(files))
+    picker = DatePicker(files, with_hours=with_hours)
+    result = curses.wrapper(_run_picker, picker)
+    if result is not TYPE_INSTEAD and with_hours and not picker.hours_shown:
+        # The window had no room for the hours, so ask for them in text.
+        ranges = result[0]
+        return ranges, ask_hours([f for f in files if in_ranges(f.taken.date(), ranges)])
+    return result
 
 
-def prompt_dates(files: list[MediaFile], use_calendar: bool = True) -> list[tuple[date, date]] | None:
-    if use_calendar and curses is not None and sys.stdout.isatty():
+def prompt_dates(files: list[MediaFile], use_calendar: bool = True,
+                 with_hours: bool = True) -> tuple[DateRanges, HourRanges]:
+    """Choose dates and hours together in the calendar, or one after the other in text."""
+    if calendar_available(use_calendar):
         try:
-            ranges = pick_dates_calendar(files)
+            result = pick_dates_calendar(files, with_hours)
         except curses.error:
-            ranges = TYPE_INSTEAD
-        if ranges is not TYPE_INSTEAD:
-            picked = [f for f in files if in_ranges(f.taken.date(), ranges)]
-            print(f"\nDates: {len(picked)} files ({human_size(sum(f.size for f in picked))}) "
-                  f"from {describe_ranges(ranges)}.")
-            return ranges  # type: ignore[return-value]
+            result = TYPE_INSTEAD
+        if result is not TYPE_INSTEAD:
+            return result  # type: ignore[return-value]
+    ranges = type_dates(files) if len({f.taken.date() for f in files}) > 1 else None
+    if not with_hours:
+        return ranges, None
+    return ranges, ask_hours([f for f in files if in_ranges(f.taken.date(), ranges)])
+
+
+def type_dates(files: list[MediaFile]) -> DateRanges:
     show_date_overview(files)
     newest = max(f.taken.date() for f in files)
     while True:
@@ -1476,18 +1704,26 @@ def prompt_dates(files: list[MediaFile], use_calendar: bool = True) -> list[tupl
         return ranges
 
 
-
-def ask_dates(files: list[MediaFile], use_calendar: bool = True) -> list[tuple[date, date]] | None:
-    """Interactive mode: copy every date (the default), or open the date chooser."""
+def ask_dates(files: list[MediaFile], use_calendar: bool = True,
+              with_hours: bool = True) -> tuple[DateRanges, HourRanges]:
+    """Interactive mode: copy everything (the default), or choose dates and hours."""
     days = Counter(f.taken.date() for f in files)
+    in_calendar = calendar_available(use_calendar)
     if len(days) <= 1:
-        return None  # nothing to choose between
+        if not with_hours or len(files) < 2:
+            return None, None  # nothing to choose between
+        if in_calendar:
+            print(f"\nThe files were all taken on {min(days)}.")
+            if choose("Hours", [f"The whole day ({len(files)} files)", "Choose hours"]) == 1:
+                return None, None
+        return prompt_dates(files, use_calendar)
     first, last = min(days), max(days)
     print(f"\nThe files were taken on {len(days)} different days, {first} to {last}.")
-    how = "calendar" if use_calendar and curses is not None and sys.stdout.isatty() else "list"
+    what = "dates and hours" if in_calendar and with_hours else "dates"
+    how = "calendar" if in_calendar else "list"
     choice = choose("Dates", [f"All dates ({len(files)} files)",
-                              f"Choose dates (opens a {how}: one day, a range, up to today, ...)"])
-    return None if choice == 1 else prompt_dates(files, use_calendar)
+                              f"Choose {what} (opens a {how}: one day, a range, up to today, ...)"])
+    return (None, None) if choice == 1 else prompt_dates(files, use_calendar, with_hours)
 
 
 # --------------------------------------------------------------------------- #
@@ -1560,12 +1796,9 @@ def describe_hours(hours: list[tuple[int, int]] | None) -> str:
     return ", ".join(f"{_clock(a)} to {_clock(b)}" for a, b in hours)
 
 
-def filter_hours(files: list[MediaFile], hours: list[tuple[int, int]] | None) -> list[MediaFile]:
-    """The files taken in `hours`. A recording split into chapters counts as taken
-    when its first chapter started, so it's never cut in half."""
-    if hours is None:
-        return files
-
+def start_times(files: list[MediaFile]) -> list[datetime]:
+    """When each file was taken, for choosing by hour. A recording split into chapters
+    counts as taken when its first chapter started, so it's never cut in half."""
     def recording(f: MediaFile):
         info = None if f.is_photo else chapter_info(f.path.stem)
         return (f.path.parent, f.taken.date(), info[0][-4:]) if info else None
@@ -1575,17 +1808,19 @@ def filter_hours(files: list[MediaFile], hours: list[tuple[int, int]] | None) ->
         key = recording(f)
         if key:
             started[key] = min(f.taken, started.get(key, f.taken))
-    kept = []
-    for f in files:
-        when = started.get(recording(f), f.taken)
-        minute = when.hour * 60 + when.minute
-        if any(a <= minute < b for a, b in hours):
-            kept.append(f)
-    return kept
+    return [started.get(recording(f), f.taken) for f in files]
+
+
+def filter_hours(files: list[MediaFile], hours: list[tuple[int, int]] | None) -> list[MediaFile]:
+    """The files taken in `hours`, going by start_times()."""
+    if hours is None:
+        return files
+    return [f for f, when in zip(files, start_times(files))
+            if any(a <= when.hour * 60 + when.minute < b for a, b in hours)]
 
 
 def ask_hours(files: list[MediaFile]) -> list[tuple[int, int]] | None:
-    """Interactive mode, when all the files are from one day: offer to narrow by hour."""
+    """Ask for the hours in text, when all the files are from one day."""
     if len(files) < 2 or len({f.taken.date() for f in files}) != 1:
         return None
     photos = Counter(f.taken.hour for f in files if f.is_photo)
@@ -1763,7 +1998,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hours", metavar="SPEC",
                    help="copy only files taken at these times of day, on every chosen date: "
                         "9-12, 14, 14:30.., ..10, 2pm-4pm, or several separated by commas. "
-                        "Interactive mode asks when the files are all from one day")
+                        "Interactive mode lets you choose them in the calendar")
     p.add_argument("--no-calendar", action="store_true",
                    help="choose dates with typed answers instead of the calendar")
     p.add_argument("--by", dest="organize", choices=("flat", "media", "type", "folder"),
@@ -1879,7 +2114,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.dates or interactive:
         assign_dates(files)
         if not args.dates:
-            ranges = ask_dates(files, use_calendar=not args.no_calendar)
+            if args.hours:  # so that the calendar counts only the files in those hours
+                files = filter_hours(files, hours)
+                if not files:
+                    print(f"Nothing to copy: no files from {describe_hours(hours)}.")
+                    return 0
+            ranges, hours_picked = ask_dates(files, use_calendar=not args.no_calendar,
+                                             with_hours=not args.hours)
+            hours = hours if args.hours else hours_picked
         files = [f for f in files if in_ranges(f.taken.date(), ranges)]
         if not files:
             print(f"Nothing to copy: no files from {describe_ranges(ranges)}.")
@@ -1891,7 +2133,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.hours or interactive:
         if files[0].taken is None:
             assign_dates(files)
-        if not args.hours:
+        if args.dates and not args.hours:
             hours = ask_hours(files)
         files = filter_hours(files, hours)
         if not files:

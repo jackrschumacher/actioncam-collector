@@ -32,6 +32,8 @@ actioncam-collect
 
 If the photos and videos were taken on more than one day, it asks whether to copy every date or choose. Choosing opens a calendar in the terminal. Days with files show their date in bold green with the number of files under it, like `(3)`. A list of months on the left shows how many files each month has and how many you've chosen.
 
+The hours of the day are on the same screen: press Tab to move to them, and Tab again to go back. Hours with files on the chosen days (or on the day under the cursor, if none is chosen yet) are in green. The hours you choose apply to every chosen day; choose none for the whole day. If all the files are from one day, it asks whether to copy the whole day or choose hours, on the same screen.
+
 | Key | Does |
 | :-- | :-- |
 | arrows (or `h j k l`) | move by day or week |
@@ -42,12 +44,13 @@ If the photos and videos were taken on more than one day, it asks whether to cop
 | `m` | choose the whole month, or unchoose it |
 | `t` | choose everything from this day up to today |
 | `a` / `c` | choose everything / clear |
+| Tab | move between the dates and the hours; Space, `v`, `n`/`p` work there too, `t` chooses from that hour to midnight, `a` or `c` goes back to the whole day |
 | Enter | done |
-| `q` | type the dates instead |
+| `q` | type the dates and hours instead |
 
 If you press `q`, if the terminal is too small, or if you pass `--no-calendar`, it asks in plain text instead: everything, one day, from a day up to today, between two days, the last N days, or several days and ranges such as `2026-12-15, 2026-12-17..2026-12-19, 2026-11`. Dates can be `2026-12-25`, `12-25` (this year), `today`, `yesterday` or `3d` (3 days ago).
 
-If the files left are all from one day, it then lists how many photos and videos were taken in each hour and asks which hours to copy. Press Enter for the whole day, or type `9-12` (9:00 up to, not including, 12:00), `14` (that hour), `14:30..` (from then on), `..10` (before 10:00), `2pm-4:30pm`, or several separated by commas. A long recording split into chapters goes by when it started, so it's never cut in half.
+In plain text, or if the window has no room for the hours, and the files left are all from one day, it then lists how many photos and videos were taken in each hour and asks which hours to copy. Press Enter for the whole day, or type `9-12` (9:00 up to, not including, 12:00), `14` (that hour), `14:30..` (from then on), `..10` (before 10:00), `2pm-4:30pm`, or several separated by commas. A long recording split into chapters goes by when it started, so it's never cut in half. This is true on the calendar screen too.
 
 Each file's date is when it was taken, read from inside the file (EXIF for photos, the MP4 header for videos), not the card's file time, which is often hours off. A `.WAV` takes its date from the video it belongs to.
 
